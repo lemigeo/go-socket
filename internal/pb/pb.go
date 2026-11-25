@@ -1,0 +1,150 @@
+// Package pb holds the wire messages of the game protocol.
+//
+// game.pb.go is generated from proto/game.proto by protoc-gen-go. This file
+// adds the thin layer the rest of the server uses: the message ID constants,
+// a table from ID to message type, and Marshal/Unmarshal helpers.
+//
+// Regenerate with (see the README for the one-time setup):
+//
+//	protoc -I proto --go_out=internal/pb --go_opt=paths=source_relative proto/game.proto
+package pb
+
+import (
+	"strconv"
+
+	"google.golang.org/protobuf/proto"
+)
+
+// Message is any generated protobuf message.
+type Message = proto.Message
+
+// Marshal encodes m. It fails only for a proto3 string field that is not
+// valid UTF-8.
+func Marshal(m Message) ([]byte, error) { return proto.Marshal(m) }
+
+// MustMarshal is Marshal for messages built from known-good values (constant
+// strings, raw bytes, numbers). It panics if m cannot be encoded.
+func MustMarshal(m Message) []byte {
+	b, err := proto.Marshal(m)
+	if err != nil {
+		panic("pb: " + err.Error())
+	}
+	return b
+}
+
+// Unmarshal decodes b into m, replacing its previous contents. Truncated
+// input and strings that are not valid UTF-8 are rejected; unknown fields are
+// skipped, so newer clients can add fields without breaking older servers.
+func Unmarshal(b []byte, m Message) error { return proto.Unmarshal(b, m) }
+
+// Message IDs. They are the MsgId enum of game.proto as uint16, which is the
+// width of the field on the wire.
+//
+// Ranges: 1-999 gateway, 1000-1099 lobby, 1100-1199 room.
+const (
+	// Gateway.
+	MsgLoginReq     = uint16(MsgId_LOGIN_REQ)
+	MsgHeartbeatReq = uint16(MsgId_HEARTBEAT_REQ)
+	MsgHeartbeatRes = uint16(MsgId_HEARTBEAT_RES)
+	MsgLoginRes     = uint16(MsgId_LOGIN_RES)
+	MsgErrorRes     = uint16(MsgId_ERROR_RES)
+
+	// Lobby.
+	MsgWelcomeRes    = uint16(MsgId_WELCOME_RES)
+	MsgListRoomsReq  = uint16(MsgId_LIST_ROOMS_REQ)
+	MsgListRoomsRes  = uint16(MsgId_LIST_ROOMS_RES)
+	MsgCreateRoomReq = uint16(MsgId_CREATE_ROOM_REQ)
+	MsgJoinRoomReq   = uint16(MsgId_JOIN_ROOM_REQ)
+	MsgJoinedRes     = uint16(MsgId_JOINED_RES)
+	MsgLeaveRoomReq  = uint16(MsgId_LEAVE_ROOM_REQ)
+	MsgLeftRes       = uint16(MsgId_LEFT_RES)
+
+	// Room.
+	MsgMoveReq          = uint16(MsgId_MOVE_REQ)
+	MsgChatReq          = uint16(MsgId_CHAT_REQ)
+	MsgChatNoti         = uint16(MsgId_CHAT_NOTI)
+	MsgPlayerJoinedNoti = uint16(MsgId_PLAYER_JOINED_NOTI)
+	MsgPlayerLeftNoti   = uint16(MsgId_PLAYER_LEFT_NOTI)
+	MsgStateNoti        = uint16(MsgId_STATE_NOTI)
+)
+
+// Error codes, under the names the rest of the code uses.
+const (
+	ErrUnspecified       = ErrorCode_ERR_UNSPECIFIED
+	ErrBadMessage        = ErrorCode_ERR_BAD_MESSAGE
+	ErrUnknownMessage    = ErrorCode_ERR_UNKNOWN_MESSAGE
+	ErrUnauthorized      = ErrorCode_ERR_UNAUTHORIZED
+	ErrNotLoggedIn       = ErrorCode_ERR_NOT_LOGGED_IN
+	ErrAlreadyLoggedIn   = ErrorCode_ERR_ALREADY_LOGGED_IN
+	ErrRateLimited       = ErrorCode_ERR_RATE_LIMITED
+	ErrServerUnavailable = ErrorCode_ERR_SERVER_UNAVAILABLE
+	ErrInternal          = ErrorCode_ERR_INTERNAL
+	ErrAlreadyInRoom     = ErrorCode_ERR_ALREADY_IN_ROOM
+	ErrNotInRoom         = ErrorCode_ERR_NOT_IN_ROOM
+	ErrRoomNotFound      = ErrorCode_ERR_ROOM_NOT_FOUND
+	ErrRoomFull          = ErrorCode_ERR_ROOM_FULL
+	ErrServerFull        = ErrorCode_ERR_SERVER_FULL
+	ErrDuplicateLogin    = ErrorCode_ERR_DUPLICATE_LOGIN
+)
+
+const (
+	gameMin = 1000
+	roomMin = 1100
+	roomMax = 1199
+)
+
+// IsGameMsg reports whether id belongs to the game server (lobby or room).
+// The gateway forwards exactly these IDs.
+func IsGameMsg(id uint16) bool { return id >= gameMin }
+
+// IsRoomMsg reports whether id is handled inside a room.
+func IsRoomMsg(id uint16) bool { return id >= roomMin && id <= roomMax }
+
+// newMessage maps every message ID to a constructor for its payload type. A
+// nil constructor means the message has no body. A test checks that every
+// MsgId in game.proto appears here.
+var newMessage = map[uint16]func() Message{
+	MsgLoginReq:     func() Message { return new(LoginReq) },
+	MsgHeartbeatReq: func() Message { return new(HeartbeatReq) },
+	MsgHeartbeatRes: func() Message { return new(HeartbeatRes) },
+	MsgLoginRes:     func() Message { return new(LoginRes) },
+	MsgErrorRes:     func() Message { return new(ErrorRes) },
+
+	MsgWelcomeRes:    func() Message { return new(WelcomeRes) },
+	MsgListRoomsReq:  nil,
+	MsgListRoomsRes:  func() Message { return new(ListRoomsRes) },
+	MsgCreateRoomReq: func() Message { return new(CreateRoomReq) },
+	MsgJoinRoomReq:   func() Message { return new(JoinRoomReq) },
+	MsgJoinedRes:     func() Message { return new(JoinedRes) },
+	MsgLeaveRoomReq:  nil,
+	MsgLeftRes:       nil,
+
+	MsgMoveReq:          func() Message { return new(MoveReq) },
+	MsgChatReq:          func() Message { return new(ChatReq) },
+	MsgChatNoti:         func() Message { return new(ChatNoti) },
+	MsgPlayerJoinedNoti: func() Message { return new(PlayerEvent) },
+	MsgPlayerLeftNoti:   func() Message { return new(PlayerEvent) },
+	MsgStateNoti:        func() Message { return new(StateNoti) },
+}
+
+// MsgName returns the proto enum name of id, or "MSG_<id>" if unknown.
+func MsgName(id uint16) string {
+	if _, ok := newMessage[id]; ok {
+		return MsgId_name[int32(id)]
+	}
+	return "MSG_" + strconv.Itoa(int(id))
+}
+
+// NewMessage returns an empty message for decoding the payload of id. known
+// is false for IDs that are not in the table; msg is nil for known IDs that
+// carry no payload.
+func NewMessage(id uint16) (msg Message, known bool) {
+	newFn, ok := newMessage[id]
+	if !ok {
+		return nil, false
+	}
+	if newFn == nil {
+		return nil, true
+	}
+	return newFn(), true
+}

@@ -1,0 +1,172 @@
+// Wire contract between game clients and the server.
+//
+// Transport: plain TCP. Every packet is
+//
+//     | length u32 (big endian) | msg_id u16 (big endian) | protobuf payload |
+//
+// where length counts msg_id plus payload. msg_id selects the handler that
+// processes the payload; its value is one of the MsgId enum values below.
+//
+// Naming: *_REQ is sent by the client, *_RES is the reply to a request and
+// *_NOTI is pushed by the server. Messages without a body (LIST_ROOMS_REQ,
+// LEAVE_ROOM_REQ, LEFT_RES) are sent with an empty payload.
+//
+// Message ID ranges:
+//       1 -  999  handled by the gateway (login, heartbeat, errors)
+//    1000 - 1099  handled by the lobby   (rooms)
+//    1100 - 1199  handled by a room      (gameplay)
+//
+// internal/pb/game.pb.go is generated from this file:
+//
+//     protoc -I proto --go_out=internal/pb --go_opt=paths=source_relative proto/game.proto
+syntax = "proto3";
+
+package game;
+
+option go_package = "github.com/lemigeo/go-socket/internal/pb";
+
+enum MsgId {
+  MSG_ID_UNSPECIFIED = 0;
+
+  // Gateway
+  LOGIN_REQ     = 1;
+  HEARTBEAT_REQ = 2;
+  HEARTBEAT_RES = 3;
+  LOGIN_RES     = 4;
+  ERROR_RES     = 9;
+
+  // Lobby
+  WELCOME_RES     = 1001;
+  LIST_ROOMS_REQ  = 1010;
+  LIST_ROOMS_RES  = 1011;
+  CREATE_ROOM_REQ = 1012;
+  JOIN_ROOM_REQ   = 1013;
+  JOINED_RES      = 1014;
+  LEAVE_ROOM_REQ  = 1015;
+  LEFT_RES        = 1016;
+
+  // Room
+  MOVE_REQ           = 1100;
+  CHAT_REQ           = 1101;
+  CHAT_NOTI          = 1110;
+  PLAYER_JOINED_NOTI = 1111;
+  PLAYER_LEFT_NOTI   = 1112;
+  STATE_NOTI         = 1113;
+}
+
+enum ErrorCode {
+  ERR_UNSPECIFIED        = 0;
+  ERR_BAD_MESSAGE        = 1;
+  ERR_UNKNOWN_MESSAGE    = 2;
+  ERR_UNAUTHORIZED       = 3;
+  ERR_NOT_LOGGED_IN      = 4;
+  ERR_ALREADY_LOGGED_IN  = 5;
+  ERR_RATE_LIMITED       = 6;
+  ERR_SERVER_UNAVAILABLE = 7;
+  ERR_INTERNAL           = 8;
+  ERR_ALREADY_IN_ROOM    = 10;
+  ERR_NOT_IN_ROOM        = 11;
+  ERR_ROOM_NOT_FOUND     = 12;
+  ERR_ROOM_FULL          = 13;
+  ERR_SERVER_FULL        = 14;
+  ERR_DUPLICATE_LOGIN    = 15;
+}
+
+// ---- Gateway ----
+
+// LOGIN_REQ must be the first message on a connection. On success the server
+// answers with LOGIN_RES (plaintext) and, from the next packet on, both sides
+// encrypt every packet (see README, "메시지 암호화"); WELCOME_RES follows,
+// already encrypted. On failure the server sends ERROR_RES and closes.
+message LoginReq {
+  string token = 1;
+  // The client's ephemeral X25519 public key (32 bytes), fresh per connection.
+  bytes client_pub = 2;
+}
+
+message LoginRes {
+  // The server's ephemeral X25519 public key (32 bytes).
+  bytes server_pub = 1;
+}
+
+message HeartbeatReq {
+  int64 client_time_ms = 1;
+}
+
+message HeartbeatRes {
+  int64 client_time_ms = 1; // echoed from the request
+  int64 server_time_ms = 2;
+}
+
+message ErrorRes {
+  ErrorCode code = 1;
+  string message = 2;
+  uint32 request_id = 3; // msg_id of the request that failed, if any
+}
+
+// ---- Lobby ----
+
+message WelcomeRes {
+  string player_id = 1;
+}
+
+message RoomInfo {
+  string id = 1;
+  string name = 2;
+  int32 players = 3;
+  int32 max_players = 4;
+}
+
+message ListRoomsRes {
+  repeated RoomInfo rooms = 1;
+}
+
+// CREATE_ROOM_REQ creates a room and joins it; the reply is JOINED_RES.
+message CreateRoomReq {
+  string name = 1;
+  int32 max_players = 2;
+}
+
+message JoinRoomReq {
+  string room_id = 1;
+}
+
+message PlayerState {
+  string id = 1;
+  float x = 2;
+  float y = 3;
+}
+
+message JoinedRes {
+  RoomInfo room = 1;
+  string you = 2;
+  repeated PlayerState players = 3;
+}
+
+// ---- Room ----
+
+// MOVE_REQ carries a movement intent, not a position. The server clamps it
+// to a unit vector and owns the resulting position.
+message MoveReq {
+  float dx = 1;
+  float dy = 2;
+}
+
+message ChatReq {
+  string text = 1;
+}
+
+message ChatNoti {
+  string from = 1;
+  string text = 2;
+}
+
+// Body of PLAYER_JOINED_NOTI and PLAYER_LEFT_NOTI.
+message PlayerEvent {
+  string player_id = 1;
+}
+
+message StateNoti {
+  uint64 tick = 1;
+  repeated PlayerState players = 2;
+}
