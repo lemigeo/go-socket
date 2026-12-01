@@ -50,14 +50,21 @@ const (
 	MsgErrorRes     = uint16(MsgId_ERROR_RES)
 
 	// Lobby.
-	MsgWelcomeRes    = uint16(MsgId_WELCOME_RES)
-	MsgListRoomsReq  = uint16(MsgId_LIST_ROOMS_REQ)
-	MsgListRoomsRes  = uint16(MsgId_LIST_ROOMS_RES)
-	MsgCreateRoomReq = uint16(MsgId_CREATE_ROOM_REQ)
-	MsgJoinRoomReq   = uint16(MsgId_JOIN_ROOM_REQ)
-	MsgJoinedRes     = uint16(MsgId_JOINED_RES)
-	MsgLeaveRoomReq  = uint16(MsgId_LEAVE_ROOM_REQ)
-	MsgLeftRes       = uint16(MsgId_LEFT_RES)
+	MsgWelcomeRes      = uint16(MsgId_WELCOME_RES)
+	MsgListRoomsReq    = uint16(MsgId_LIST_ROOMS_REQ)
+	MsgListRoomsRes    = uint16(MsgId_LIST_ROOMS_RES)
+	MsgCreateRoomReq   = uint16(MsgId_CREATE_ROOM_REQ)
+	MsgJoinRoomReq     = uint16(MsgId_JOIN_ROOM_REQ)
+	MsgJoinedRes       = uint16(MsgId_JOINED_RES)
+	MsgLeaveRoomReq    = uint16(MsgId_LEAVE_ROOM_REQ)
+	MsgLeftRes         = uint16(MsgId_LEFT_RES)
+	MsgStartGameReq    = uint16(MsgId_START_GAME_REQ)
+	MsgMoveToRoomNoti  = uint16(MsgId_MOVE_TO_ROOM_NOTI)
+	MsgMoveToLobbyNoti = uint16(MsgId_MOVE_TO_LOBBY_NOTI)
+	MsgEnterGameReq    = uint16(MsgId_ENTER_GAME_REQ)
+	MsgEnterGameRes    = uint16(MsgId_ENTER_GAME_RES)
+	MsgRoomUpdateNoti  = uint16(MsgId_ROOM_UPDATE_NOTI)
+	MsgRoomClosedNoti  = uint16(MsgId_ROOM_CLOSED_NOTI)
 
 	// Room.
 	MsgMoveReq          = uint16(MsgId_MOVE_REQ)
@@ -85,6 +92,10 @@ const (
 	ErrRoomFull          = ErrorCode_ERR_ROOM_FULL
 	ErrServerFull        = ErrorCode_ERR_SERVER_FULL
 	ErrDuplicateLogin    = ErrorCode_ERR_DUPLICATE_LOGIN
+	ErrNotRoomOwner      = ErrorCode_ERR_NOT_ROOM_OWNER
+	ErrGameStarted       = ErrorCode_ERR_GAME_STARTED
+	ErrNotAttendee       = ErrorCode_ERR_NOT_ATTENDEE
+	ErrNoGameServer      = ErrorCode_ERR_NO_GAME_SERVER
 )
 
 const (
@@ -110,14 +121,21 @@ var newMessage = map[uint16]func() Message{
 	MsgLoginRes:     func() Message { return new(LoginRes) },
 	MsgErrorRes:     func() Message { return new(ErrorRes) },
 
-	MsgWelcomeRes:    func() Message { return new(WelcomeRes) },
-	MsgListRoomsReq:  nil,
-	MsgListRoomsRes:  func() Message { return new(ListRoomsRes) },
-	MsgCreateRoomReq: func() Message { return new(CreateRoomReq) },
-	MsgJoinRoomReq:   func() Message { return new(JoinRoomReq) },
-	MsgJoinedRes:     func() Message { return new(JoinedRes) },
-	MsgLeaveRoomReq:  nil,
-	MsgLeftRes:       nil,
+	MsgWelcomeRes:      func() Message { return new(WelcomeRes) },
+	MsgListRoomsReq:    nil,
+	MsgListRoomsRes:    func() Message { return new(ListRoomsRes) },
+	MsgCreateRoomReq:   func() Message { return new(CreateRoomReq) },
+	MsgJoinRoomReq:     func() Message { return new(JoinRoomReq) },
+	MsgJoinedRes:       func() Message { return new(JoinedRes) },
+	MsgLeaveRoomReq:    nil,
+	MsgLeftRes:         nil,
+	MsgStartGameReq:    nil,
+	MsgMoveToRoomNoti:  func() Message { return new(RoomInfo) },
+	MsgMoveToLobbyNoti: nil,
+	MsgEnterGameReq:    nil,
+	MsgEnterGameRes:    func() Message { return new(JoinedRes) },
+	MsgRoomUpdateNoti:  func() Message { return new(RoomInfo) },
+	MsgRoomClosedNoti:  func() Message { return new(RoomInfo) },
 
 	MsgMoveReq:          func() Message { return new(MoveReq) },
 	MsgChatReq:          func() Message { return new(ChatReq) },

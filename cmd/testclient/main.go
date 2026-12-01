@@ -5,6 +5,8 @@
 //	rooms                     list rooms
 //	create [name] [max]       create a room and join it
 //	join <room_id>            join a room
+//	start                     start the game of your room (creator only)
+//	enter                     enter the game after MOVE_TO_ROOM_NOTI
 //	leave                     leave the current room
 //	move <dx> <dy>            set movement direction (0 0 to stop)
 //	chat <text>               chat in the room
@@ -95,7 +97,7 @@ func main() {
 	if err := packet.Write(conn, pb.MsgLoginReq, loginBytes); err != nil {
 		fatal(err)
 	}
-	fmt.Fprintf(os.Stderr, "connected to %s as %s\ncommands: rooms | create [name] [max] | join <id> | leave | move <dx> <dy> | chat <text> | hb | raw <id> [hex] | quit\n", *addr, *player)
+	fmt.Fprintf(os.Stderr, "connected to %s as %s\ncommands: rooms | create [name] [max] | join <id> | start | enter | leave | move <dx> <dy> | chat <text> | hb | raw <id> [hex] | quit\n", *addr, *player)
 
 	go func() {
 		br := bufio.NewReader(conn)
@@ -211,6 +213,10 @@ func parseCommand(line string) (id uint16, msg pb.Message, raw []byte, err error
 			return 0, nil, nil, fmt.Errorf("usage: join <room_id>")
 		}
 		return pb.MsgJoinRoomReq, &pb.JoinRoomReq{RoomId: rest}, nil, nil
+	case "start":
+		return pb.MsgStartGameReq, nil, nil, nil
+	case "enter":
+		return pb.MsgEnterGameReq, nil, nil, nil
 	case "leave":
 		return pb.MsgLeaveRoomReq, nil, nil, nil
 	case "move":

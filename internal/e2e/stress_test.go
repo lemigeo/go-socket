@@ -11,7 +11,7 @@ import (
 
 // Many clients log in at the same moment. The switch to encryption happens at
 // an exact point in each connection's packet order (LOGIN_RES in plaintext,
-// WELCOME_RES from the game server encrypted), and this is what would break
+// WELCOME_RES from the lobby server encrypted), and this is what would break
 // first if the two paths could race.
 func TestManyClientsLoginConcurrently(t *testing.T) {
 	const clients, requests = 100, 20
@@ -32,7 +32,7 @@ func TestManyClientsLoginConcurrently(t *testing.T) {
 		}
 	}
 
-	// Then keep all of them busy: gateway-handled and game-server-handled
+	// Then keep all of them busy: gateway-handled and lobby-server-handled
 	// requests interleaved, in both directions at once.
 	for r := 0; r < requests; r++ {
 		for _, c := range cs {
@@ -40,7 +40,7 @@ func TestManyClientsLoginConcurrently(t *testing.T) {
 			c.send(pb.MsgListRoomsReq, nil)
 		}
 	}
-	// Gateway-handled and game-server-handled replies take different paths,
+	// Gateway-handled and lobby-server-handled replies take different paths,
 	// so only the order within each kind is guaranteed, not across kinds.
 	for i, c := range cs {
 		heartbeats, lists := 0, 0

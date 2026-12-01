@@ -44,7 +44,7 @@ type playerState struct {
 // Room is one game instance. A single goroutine (run) owns all of its state,
 // so no locks are needed: everything else talks to it through its inbox.
 //
-// The lobby is the only sender and keeps join/leave counts itself, so the
+// The hub is the only sender and keeps join/leave counts itself, so the
 // room never has to report back. Client messages are dispatched by ID
 // through the room's own router.
 type Room struct {
@@ -143,7 +143,7 @@ func (r *Room) onJoin(s *Session) {
 	})
 	r.dirty = true
 	info := r.info()
-	s.Send(pb.MsgJoinedRes, &pb.JoinedRes{Room: info, You: s.PlayerID, Players: r.snapshot()})
+	s.Send(pb.MsgEnterGameRes, &pb.JoinedRes{Room: info, You: s.PlayerID, Players: r.snapshot()})
 	r.broadcastExcept(s, pb.MsgPlayerJoinedNoti, &pb.PlayerEvent{PlayerId: s.PlayerID})
 }
 
@@ -161,7 +161,7 @@ func (r *Room) onLeave(s *Session) {
 func (r *Room) onMove(s *Session, req *pb.MoveReq) error {
 	p := r.find(s)
 	if p == nil {
-		return nil // already left; the lobby's leave event is in flight
+		return nil // already left; the hub's leave event is in flight
 	}
 	dx, dy := float64(req.Dx), float64(req.Dy)
 	// Protobuf floats can carry NaN and Inf; they would poison the position.

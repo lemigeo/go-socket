@@ -54,14 +54,21 @@ const (
 	MsgId_LOGIN_RES     MsgId = 4
 	MsgId_ERROR_RES     MsgId = 9
 	// Lobby
-	MsgId_WELCOME_RES     MsgId = 1001
-	MsgId_LIST_ROOMS_REQ  MsgId = 1010
-	MsgId_LIST_ROOMS_RES  MsgId = 1011
-	MsgId_CREATE_ROOM_REQ MsgId = 1012
-	MsgId_JOIN_ROOM_REQ   MsgId = 1013
-	MsgId_JOINED_RES      MsgId = 1014
-	MsgId_LEAVE_ROOM_REQ  MsgId = 1015
-	MsgId_LEFT_RES        MsgId = 1016
+	MsgId_WELCOME_RES        MsgId = 1001
+	MsgId_LIST_ROOMS_REQ     MsgId = 1010
+	MsgId_LIST_ROOMS_RES     MsgId = 1011
+	MsgId_CREATE_ROOM_REQ    MsgId = 1012
+	MsgId_JOIN_ROOM_REQ      MsgId = 1013
+	MsgId_JOINED_RES         MsgId = 1014
+	MsgId_LEAVE_ROOM_REQ     MsgId = 1015
+	MsgId_LEFT_RES           MsgId = 1016
+	MsgId_START_GAME_REQ     MsgId = 1017
+	MsgId_MOVE_TO_ROOM_NOTI  MsgId = 1018
+	MsgId_MOVE_TO_LOBBY_NOTI MsgId = 1019
+	MsgId_ENTER_GAME_REQ     MsgId = 1020
+	MsgId_ENTER_GAME_RES     MsgId = 1021
+	MsgId_ROOM_UPDATE_NOTI   MsgId = 1022
+	MsgId_ROOM_CLOSED_NOTI   MsgId = 1023
 	// Room
 	MsgId_MOVE_REQ           MsgId = 1100
 	MsgId_CHAT_REQ           MsgId = 1101
@@ -88,6 +95,13 @@ var (
 		1014: "JOINED_RES",
 		1015: "LEAVE_ROOM_REQ",
 		1016: "LEFT_RES",
+		1017: "START_GAME_REQ",
+		1018: "MOVE_TO_ROOM_NOTI",
+		1019: "MOVE_TO_LOBBY_NOTI",
+		1020: "ENTER_GAME_REQ",
+		1021: "ENTER_GAME_RES",
+		1022: "ROOM_UPDATE_NOTI",
+		1023: "ROOM_CLOSED_NOTI",
 		1100: "MOVE_REQ",
 		1101: "CHAT_REQ",
 		1110: "CHAT_NOTI",
@@ -110,6 +124,13 @@ var (
 		"JOINED_RES":         1014,
 		"LEAVE_ROOM_REQ":     1015,
 		"LEFT_RES":           1016,
+		"START_GAME_REQ":     1017,
+		"MOVE_TO_ROOM_NOTI":  1018,
+		"MOVE_TO_LOBBY_NOTI": 1019,
+		"ENTER_GAME_REQ":     1020,
+		"ENTER_GAME_RES":     1021,
+		"ROOM_UPDATE_NOTI":   1022,
+		"ROOM_CLOSED_NOTI":   1023,
 		"MOVE_REQ":           1100,
 		"CHAT_REQ":           1101,
 		"CHAT_NOTI":          1110,
@@ -164,6 +185,10 @@ const (
 	ErrorCode_ERR_ROOM_FULL          ErrorCode = 13
 	ErrorCode_ERR_SERVER_FULL        ErrorCode = 14
 	ErrorCode_ERR_DUPLICATE_LOGIN    ErrorCode = 15
+	ErrorCode_ERR_NOT_ROOM_OWNER     ErrorCode = 16
+	ErrorCode_ERR_GAME_STARTED       ErrorCode = 17
+	ErrorCode_ERR_NOT_ATTENDEE       ErrorCode = 18
+	ErrorCode_ERR_NO_GAME_SERVER     ErrorCode = 19
 )
 
 // Enum value maps for ErrorCode.
@@ -184,6 +209,10 @@ var (
 		13: "ERR_ROOM_FULL",
 		14: "ERR_SERVER_FULL",
 		15: "ERR_DUPLICATE_LOGIN",
+		16: "ERR_NOT_ROOM_OWNER",
+		17: "ERR_GAME_STARTED",
+		18: "ERR_NOT_ATTENDEE",
+		19: "ERR_NO_GAME_SERVER",
 	}
 	ErrorCode_value = map[string]int32{
 		"ERR_UNSPECIFIED":        0,
@@ -201,6 +230,10 @@ var (
 		"ERR_ROOM_FULL":          13,
 		"ERR_SERVER_FULL":        14,
 		"ERR_DUPLICATE_LOGIN":    15,
+		"ERR_NOT_ROOM_OWNER":     16,
+		"ERR_GAME_STARTED":       17,
+		"ERR_NOT_ATTENDEE":       18,
+		"ERR_NO_GAME_SERVER":     19,
 	}
 )
 

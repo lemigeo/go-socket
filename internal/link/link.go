@@ -1,12 +1,13 @@
-// Package link implements the framed TCP link between the gateway and the
-// game server.
+// Package link implements the framed TCP link between the gateway and a
+// backend (the lobby server or the game server).
 //
 // Wire format (big endian):
 //
 //	| length uint32 | kind uint8 | session uint64 | msg_id uint16 | payload ... |
 //
 // length counts everything after the length field itself. A single TCP
-// connection multiplexes all client sessions of one gateway. msg_id and
+// connection multiplexes all client sessions of one gateway; the gateway keeps
+// one link to the lobby server and one to the game server. msg_id and
 // payload are the client's protobuf message, carried through unchanged; the
 // gateway never decodes game messages. msg_id is 0 for frames without one
 // (Connect, Disconnect).
@@ -26,14 +27,32 @@ import (
 type Kind uint8
 
 const (
-	// KindConnect (gateway -> game): a new client session. Payload is the
+	// KindConnect (gateway -> lobby): a new client session. Payload is the
 	// authenticated player ID.
 	KindConnect Kind = 1
-	// KindDisconnect (both ways): the session ended. Gateway -> game means the
-	// client went away; game -> gateway means the server wants it closed.
+	// KindDisconnect (both ways): the session ended. Gateway -> backend means
+	// the client went away; backend -> gateway means the server wants it closed.
 	KindDisconnect Kind = 2
 	// KindData (both ways): opaque application payload for a session.
 	KindData Kind = 3
+	// KindEnter (gateway -> game): the client asked to enter the game it was
+	// sent to (ENTER_GAME_REQ). Payload is an Enter with the authenticated
+	// player ID; the game server checks it against the room's attendees.
+	KindEnter Kind = 4
+	// KindLeave: the session is back in the lobby. Gateway -> lobby and
+	// gateway -> game mean the client left its room (the lobby answers with
+	// LEFT_RES). Game -> gateway means the game server refused or ended the
+	// session: the gateway stops routing room messages to it and the client
+	// stays in the lobby.
+	KindLeave Kind = 5
+	// KindCreateRoom (lobby -> game): create a room for a started game and
+	// reserve it for the listed attendees. Session is a request ID chosen by
+	// the lobby; the game server answers with KindCreateRoomRes on the same
+	// connection. Payload is a CreateRoom.
+	KindCreateRoom Kind = 7
+	// KindCreateRoomRes (game -> lobby): the answer to KindCreateRoom. Session
+	// echoes the request ID; the payload is one status byte (CreateOK, ...).
+	KindCreateRoomRes Kind = 8
 )
 
 // Frame is one message on the link.

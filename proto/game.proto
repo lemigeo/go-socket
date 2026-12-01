@@ -44,6 +44,13 @@ enum MsgId {
   JOINED_RES      = 1014;
   LEAVE_ROOM_REQ  = 1015;
   LEFT_RES        = 1016;
+  START_GAME_REQ     = 1017;
+  MOVE_TO_ROOM_NOTI  = 1018;
+  MOVE_TO_LOBBY_NOTI = 1019;
+  ENTER_GAME_REQ     = 1020;
+  ENTER_GAME_RES     = 1021;
+  ROOM_UPDATE_NOTI   = 1022;
+  ROOM_CLOSED_NOTI   = 1023;
 
   // Room
   MOVE_REQ           = 1100;
@@ -70,6 +77,10 @@ enum ErrorCode {
   ERR_ROOM_FULL          = 13;
   ERR_SERVER_FULL        = 14;
   ERR_DUPLICATE_LOGIN    = 15;
+  ERR_NOT_ROOM_OWNER     = 16;
+  ERR_GAME_STARTED       = 17;
+  ERR_NOT_ATTENDEE       = 18;
+  ERR_NO_GAME_SERVER     = 19;
 }
 
 // ---- Gateway ----
@@ -121,7 +132,27 @@ message ListRoomsRes {
   repeated RoomInfo rooms = 1;
 }
 
-// CREATE_ROOM_REQ creates a room and joins it; the reply is JOINED_RES.
+// CREATE_ROOM_REQ creates a room and joins it; the reply is JOINED_RES. A
+// room created or joined this way is a waiting room: nobody plays yet.
+//
+// Starting a game:
+//   1. The creator sends START_GAME_REQ (no body). On success every player in
+//      the room gets MOVE_TO_ROOM_NOTI (body RoomInfo); failures are answered
+//      to the creator with ERROR_RES (ERR_NOT_ROOM_OWNER, ERR_GAME_STARTED,
+//      ERR_NO_GAME_SERVER, ...).
+//   2. Each player answers with ENTER_GAME_REQ (no body).
+//   3. A player in the room's attendee list gets ENTER_GAME_RES (body
+//      JoinedRes) and is in the game; from then on MOVE_REQ and CHAT_REQ
+//      work. Anyone else gets MOVE_TO_LOBBY_NOTI (no body) and stays in the
+//      lobby.
+//
+// Waiting room (status 1):
+//   - Somebody enters or leaves: everybody in the room gets ROOM_UPDATE_NOTI
+//     (body RoomInfo with the new player count).
+//   - LEAVE_ROOM_REQ puts the player back in the lobby (LEFT_RES). When the
+//     creator leaves, the room becomes inactive and every other player gets
+//     ROOM_CLOSED_NOTI (body RoomInfo) and is out of the room.
+//   - Once the game has started (status 2) the lobby ignores LEAVE_ROOM_REQ.
 message CreateRoomReq {
   string name = 1;
   int32 max_players = 2;

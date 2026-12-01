@@ -18,7 +18,7 @@ type sessionKey struct {
 
 // Session is one connected player as seen by the game server.
 //
-// The room field is owned by the lobby goroutine. Everything else is
+// The room field is owned by the hub goroutine. Everything else is
 // immutable after creation, so a *Session can be handed to room goroutines.
 type Session struct {
 	key      sessionKey
