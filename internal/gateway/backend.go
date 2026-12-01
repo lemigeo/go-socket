@@ -15,9 +15,11 @@ const (
 	maxBackoff = 5 * time.Second
 )
 
-// backend keeps one framed TCP link to the game server alive, reconnecting
-// with exponential backoff. All client sessions share this single link.
+// backend keeps one framed TCP link to a backend server (the lobby server or
+// a game server) alive, reconnecting with exponential backoff. All client
+// sessions share this single link.
 type backend struct {
+	name    string // "lobby" or "game <server name>", for logs and error messages
 	addr    string
 	queue   int
 	log     *slog.Logger
@@ -28,13 +30,24 @@ type backend struct {
 	lk *link.Link
 }
 
+// waitUp waits until the link is established or ctx ends, and reports whether
+// it is up.
+func (b *backend) waitUp(ctx context.Context) bool {
+	for !b.up() {
+		if !sleep(ctx, 10*time.Millisecond) {
+			return b.up()
+		}
+	}
+	return true
+}
+
 func (b *backend) up() bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.lk != nil
 }
 
-// send queues a frame for the game server; false means it was not delivered.
+// send queues a frame for the backend; false means it was not delivered.
 func (b *backend) send(f link.Frame) bool {
 	b.mu.RLock()
 	lk := b.lk
@@ -48,7 +61,7 @@ func (b *backend) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		conn, err := dialer.DialContext(ctx, "tcp", b.addr)
 		if err != nil {
-			b.log.Warn("game server unreachable", "addr", b.addr, "err", err, "retry_in", backoff)
+			b.log.Warn("backend unreachable", "backend", b.name, "addr", b.addr, "err", err, "retry_in", backoff)
 			if !sleep(ctx, backoff) {
 				return
 			}
@@ -63,7 +76,7 @@ func (b *backend) run(ctx context.Context) {
 		b.mu.Lock()
 		b.lk = lk
 		b.mu.Unlock()
-		b.log.Info("connected to game server", "addr", b.addr)
+		b.log.Info("connected to backend", "backend", b.name, "addr", b.addr)
 
 		// Closing the link on shutdown unblocks Run.
 		stop := context.AfterFunc(ctx, lk.Close)
@@ -75,7 +88,7 @@ func (b *backend) run(ctx context.Context) {
 		b.lk = nil
 		b.mu.Unlock()
 		if ctx.Err() == nil {
-			b.log.Warn("lost game server link", "err", err)
+			b.log.Warn("lost backend link", "backend", b.name, "err", err)
 		}
 		b.onDown()
 	}

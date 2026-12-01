@@ -1,5 +1,5 @@
-// Package e2e runs a real gateway and game server in-process and drives them
-// with raw TCP clients speaking length-prefixed protobuf packets. After login
+// Package e2e runs a real gateway, lobby server and game server in-process and
+// drives them with raw TCP clients speaking length-prefixed protobuf packets. After login
 // every packet is encrypted, and the test client does what a real client does:
 // it sends its public key in LoginReq, derives the keys from LoginRes and
 // seals everything it sends from then on.
@@ -12,56 +12,136 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/lemigeo/go-socket/internal/game"
 	"github.com/lemigeo/go-socket/internal/gateway"
+	"github.com/lemigeo/go-socket/internal/lobby"
 	"github.com/lemigeo/go-socket/internal/packet"
 	"github.com/lemigeo/go-socket/internal/pb"
+	"github.com/lemigeo/go-socket/internal/redis"
+	"github.com/lemigeo/go-socket/internal/redis/redistest"
+	"github.com/lemigeo/go-socket/internal/registry"
 	"github.com/lemigeo/go-socket/internal/secure"
+	"github.com/lemigeo/go-socket/internal/store"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 type stack struct {
-	gwAddr   string
-	stopGame context.CancelFunc // stops only the game server
+	t         *testing.T
+	ctx       context.Context
+	gwAddr    string
+	stopGame  context.CancelFunc // stops only the first game server
+	stopLobby context.CancelFunc // stops only the first lobby server
+	rooms     *store.Memory      // what the lobbies persisted (stands in for MySQL)
+	reg       *registry.Memory   // Redis: user locations, game servers, room members
+	capacity  int                // players per room on the lobby servers
 }
 
+// startStack starts a gateway, a lobby server ("lobby-1", rooms of two) and a
+// game server ("game-1"), all sharing one in-memory registry.
 func startStack(t *testing.T, gwCfg gateway.Config) *stack {
+	return startStackWith(t, gwCfg, nil)
+}
+
+// startStackWith is startStack with a chance to change the game server's config.
+func startStackWith(t *testing.T, gwCfg gateway.Config, gameCfg func(*game.Config)) *stack {
+	return startStackSized(t, gwCfg, gameCfg, 2)
+}
+
+// startStackSized is startStackWith with the room capacity of the lobby servers.
+func startStackSized(t *testing.T, gwCfg gateway.Config, gameCfg func(*game.Config), capacity int) *stack {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	gs := game.NewServer(game.Config{ListenAddr: "127.0.0.1:0", TickRate: 50, Logger: quiet})
+	s := &stack{t: t, ctx: ctx, reg: registry.NewMemory(), rooms: store.NewMemory(), capacity: capacity}
+	s.stopGame = s.addGameServer("game-1", gameCfg)
+
+	ls := lobby.NewServer(lobby.Config{
+		ListenAddr: "127.0.0.1:0", MaxRoomPlayers: capacity, Rooms: s.rooms, Name: "lobby-1", Registry: s.reg,
+		NoticeInterval: 10 * time.Millisecond, Logger: quiet,
+	})
+	if err := ls.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	lobbyCtx, stopLobby := context.WithCancel(ctx)
+	s.stopLobby = stopLobby
+	go ls.Serve(lobbyCtx)
+
+	s.gwAddr = s.startGateway(ls.Addr().String(), gwCfg)
+	return s
+}
+
+// addGameServer starts another game server in the shared registry and returns
+// the function that stops it. The gateways find it through the registry.
+func (s *stack) addGameServer(name string, mutate func(*game.Config)) context.CancelFunc {
+	s.t.Helper()
+	cfg := game.Config{
+		ListenAddr: "127.0.0.1:0", TickRate: 50, Name: name, AdvertiseIP: "127.0.0.1", Registry: s.reg, Logger: quiet,
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	gs := game.NewServer(cfg)
 	if err := gs.Listen(); err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
-	gameCtx, stopGame := context.WithCancel(ctx)
-	go gs.Serve(gameCtx)
+	ctx, stop := context.WithCancel(s.ctx)
+	go gs.Serve(ctx)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, ok := s.reg.Server(registry.TypeGame, name); ok {
+			return stop
+		}
+		if time.Now().After(deadline) {
+			s.t.Fatalf("game server %s never registered", name)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
-	gwCfg.ListenAddr = "127.0.0.1:0"
-	gwCfg.BackendAddr = gs.Addr().String()
-	gwCfg.Logger = quiet
-	if gwCfg.Auth == nil {
-		gwCfg.Auth = gateway.DevAuth{}
+// addLobby starts a second lobby server (and a gateway in front of it) that
+// shares the rooms and the registry, and returns the gateway's address.
+func (s *stack) addLobby(name string) string {
+	s.t.Helper()
+	ls := lobby.NewServer(lobby.Config{
+		ListenAddr: "127.0.0.1:0", MaxRoomPlayers: s.capacity, Rooms: s.rooms, Name: name, Registry: s.reg,
+		NoticeInterval: 10 * time.Millisecond, Logger: quiet,
+	})
+	if err := ls.Listen(); err != nil {
+		s.t.Fatal(err)
 	}
-	gw := gateway.New(gwCfg)
+	go ls.Serve(s.ctx)
+	return s.startGateway(ls.Addr().String(), gateway.Config{})
+}
+
+func (s *stack) startGateway(lobbyAddr string, cfg gateway.Config) string {
+	s.t.Helper()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.LobbyAddr = lobbyAddr
+	cfg.Registry = s.reg
+	cfg.Logger = quiet
+	if cfg.Auth == nil {
+		cfg.Auth = gateway.DevAuth{}
+	}
+	gw := gateway.New(cfg)
 	if err := gw.Listen(); err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
-	go gw.Serve(ctx)
-
+	go gw.Serve(s.ctx)
 	deadline := time.Now().Add(3 * time.Second)
 	for !gw.BackendUp() {
 		if time.Now().After(deadline) {
-			t.Fatal("gateway never connected to the game server")
+			s.t.Fatal("gateway never connected to the lobby server")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return &stack{gwAddr: gw.Addr().String(), stopGame: stopGame}
+	return gw.Addr().String()
 }
 
 type inMsg struct {
@@ -289,6 +369,62 @@ func mustPacket(id uint16, payload []byte) []byte {
 	return b.Bytes()
 }
 
+// enterGame sends ENTER_GAME_REQ and returns the ENTER_GAME_RES.
+func (c *testClient) enterGame() *pb.JoinedRes {
+	c.t.Helper()
+	c.send(pb.MsgEnterGameReq, nil)
+	return recv[pb.JoinedRes](c, pb.MsgEnterGameRes)
+}
+
+// expectNone fails if a message with the given ID arrives within d.
+func (c *testClient) expectNone(id uint16, d time.Duration) {
+	c.t.Helper()
+	timeout := time.After(d)
+	for {
+		select {
+		case m, ok := <-c.msgs:
+			if !ok {
+				return
+			}
+			if m.id == id {
+				c.t.Fatalf("unexpected %s", pb.MsgName(id))
+			}
+		case <-timeout:
+			return
+		}
+	}
+}
+
+// createRoom makes c create a room and returns its ID.
+func (c *testClient) createRoom(name string) string {
+	c.t.Helper()
+	c.send(pb.MsgCreateRoomReq, &pb.CreateRoomReq{Name: name})
+	return recv[pb.JoinedRes](c, pb.MsgJoinedRes).Room.Id
+}
+
+// joinRoom makes c join a room.
+func (c *testClient) joinRoom(id string) {
+	c.t.Helper()
+	c.send(pb.MsgJoinRoomReq, &pb.JoinRoomReq{RoomId: id})
+	c.expect(pb.MsgJoinedRes)
+}
+
+// playGame has owner create a room, the others join it, the owner start the
+// game and everybody enter it. It returns the room ID.
+func playGame(owner *testClient, others ...*testClient) string {
+	owner.t.Helper()
+	id := owner.createRoom("arena")
+	for _, o := range others {
+		o.joinRoom(id)
+	}
+	owner.send(pb.MsgStartGameReq, nil)
+	for _, c := range append([]*testClient{owner}, others...) {
+		c.expect(pb.MsgMoveToRoomNoti)
+		c.enterGame()
+	}
+	return id
+}
+
 func findPlayer(players []*pb.PlayerState, id string) (*pb.PlayerState, bool) {
 	for _, p := range players {
 		if p.Id == id {
@@ -301,10 +437,11 @@ func findPlayer(players []*pb.PlayerState, id string) (*pb.PlayerState, bool) {
 func TestRoomLifecycle(t *testing.T) {
 	s := startStack(t, gateway.Config{})
 
+	// A room is a waiting room until its creator starts the game.
 	alice := s.connect(t, "alice")
 	alice.send(pb.MsgCreateRoomReq, &pb.CreateRoomReq{Name: "arena", MaxPlayers: 2})
 	joined := recv[pb.JoinedRes](alice, pb.MsgJoinedRes)
-	if joined.Room == nil || joined.Room.Name != "arena" || joined.Room.MaxPlayers != 2 || len(joined.Players) != 1 {
+	if joined.Room == nil || joined.Room.Name != "arena" || joined.Room.MaxPlayers != 2 || joined.Room.Players != 1 {
 		t.Fatalf("unexpected joined: %+v", joined)
 	}
 	roomID := joined.Room.Id
@@ -317,12 +454,8 @@ func TestRoomLifecycle(t *testing.T) {
 	}
 
 	bob.send(pb.MsgJoinRoomReq, &pb.JoinRoomReq{RoomId: roomID})
-	bobJoined := recv[pb.JoinedRes](bob, pb.MsgJoinedRes)
-	if len(bobJoined.Players) != 2 {
-		t.Fatalf("bob should see 2 players, got %d", len(bobJoined.Players))
-	}
-	if ev := recv[pb.PlayerEvent](alice, pb.MsgPlayerJoinedNoti); ev.PlayerId != "bob" {
-		t.Fatalf("alice was told %q joined", ev.PlayerId)
+	if bobJoined := recv[pb.JoinedRes](bob, pb.MsgJoinedRes); bobJoined.Room.Players != 2 {
+		t.Fatalf("bob should see 2 players, got %d", bobJoined.Room.Players)
 	}
 
 	// The room is full now.
@@ -336,8 +469,29 @@ func TestRoomLifecycle(t *testing.T) {
 	carol.send(pb.MsgMoveReq, &pb.MoveReq{Dx: 1})
 	carol.expectError(pb.ErrNotInRoom)
 
+	// Nobody moves before the game starts.
+	bob.send(pb.MsgMoveReq, &pb.MoveReq{Dx: 1})
+	bob.expectError(pb.ErrNotInRoom)
+
+	alice.send(pb.MsgStartGameReq, nil)
+	for _, c := range []*testClient{alice, bob} {
+		if m := recv[pb.RoomInfo](c, pb.MsgMoveToRoomNoti); m.Id != roomID || m.Name != "arena" || m.Players != 2 || m.MaxPlayers != 2 {
+			t.Fatalf("unexpected move notice: %+v", m)
+		}
+	}
+	if res := alice.enterGame(); len(res.Players) != 1 || res.You != "alice" || res.Room.Id != roomID {
+		t.Fatalf("alice entered: %+v", res)
+	}
+	bobIn := bob.enterGame()
+	if len(bobIn.Players) != 2 {
+		t.Fatalf("bob should see 2 players, got %d", len(bobIn.Players))
+	}
+	if ev := recv[pb.PlayerEvent](alice, pb.MsgPlayerJoinedNoti); ev.PlayerId != "bob" {
+		t.Fatalf("alice was told %q joined", ev.PlayerId)
+	}
+
 	// Movement is simulated by the server and broadcast to the room.
-	start, _ := findPlayer(bobJoined.Players, "bob")
+	start, _ := findPlayer(bobIn.Players, "bob")
 	dx := float32(1)
 	if start.X > 50 {
 		dx = -1
@@ -369,7 +523,7 @@ func TestRoomLifecycle(t *testing.T) {
 		t.Fatalf("alice was told %q left", ev.PlayerId)
 	}
 
-	// An empty room is removed.
+	// A room that has been played in is gone from the list once empty.
 	alice.send(pb.MsgLeaveRoomReq, nil)
 	alice.expect(pb.MsgLeftRes)
 	alice.send(pb.MsgListRoomsReq, nil)
@@ -432,17 +586,16 @@ func TestRoutingErrorsKeepConnectionOpen(t *testing.T) {
 	c.send(pb.MsgChatReq, &pb.ChatReq{Text: "anyone?"})
 	c.expectError(pb.ErrNotInRoom)
 
-	// Inside a room the room's own router answers.
-	c.send(pb.MsgCreateRoomReq, &pb.CreateRoomReq{})
-	c.expect(pb.MsgJoinedRes)
+	// Inside the game the room's own router answers.
+	playGame(c)
 	c.send(1150, nil) // in the room range, but nothing handles it
 	c.expectError(pb.ErrUnknownMessage)
 	c.sendRaw(pb.MsgMoveReq, []byte{0xff})
 	c.expectError(pb.ErrBadMessage)
-	c.send(pb.MsgMoveReq, &pb.MoveReq{Dx: float32(math.NaN())})
+	c.send(pb.MsgMoveReq, &pb.MoveReq{Dx: float32(math.NaN())}) // NANINF-BEGIN
 	c.expectError(pb.ErrBadMessage)
 	c.send(pb.MsgMoveReq, &pb.MoveReq{Dx: float32(math.Inf(1))})
-	c.expectError(pb.ErrBadMessage)
+	c.expectError(pb.ErrBadMessage) // NANINF-END
 
 	// The connection survived all of that.
 	c.send(pb.MsgHeartbeatReq, &pb.HeartbeatReq{ClientTimeMs: 1})
@@ -600,15 +753,15 @@ func TestSplitAndCoalescedPackets(t *testing.T) {
 	}
 }
 
-func TestClientsAreDroppedWhenGameServerDies(t *testing.T) {
+func TestClientsAreDroppedWhenLobbyServerDies(t *testing.T) {
 	s := startStack(t, gateway.Config{})
 	c := s.connect(t, "alice")
 
-	s.stopGame() // the gateway keeps running; only its backend link dies
+	s.stopLobby() // the gateway keeps running; only its lobby link dies
 	c.expectError(pb.ErrServerUnavailable)
 	c.waitEOF()
 
-	// With no game server behind it, the gateway turns new connections away
+	// With no lobby server behind it, the gateway turns new connections away
 	// instead of accepting clients it cannot serve.
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -626,8 +779,278 @@ func TestClientsAreDroppedWhenGameServerDies(t *testing.T) {
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("gateway kept accepting clients without a game server")
+			t.Fatal("gateway kept accepting clients without a lobby server")
 		}
+	}
+}
+
+// Losing the game server ends the sessions that are in the game. Clients
+// waiting in the lobby keep their connection and their room; only starting a
+// game fails, and the room stays open for another try.
+func TestGameServerDeathOnlyAffectsRooms(t *testing.T) {
+	s := startStack(t, gateway.Config{})
+	playing := s.connect(t, "alice")
+	playGame(playing)
+	waiting := s.connect(t, "bob")
+	waitingRoom := waiting.createRoom("waiting")
+
+	s.stopGame()
+	playing.expectError(pb.ErrServerUnavailable)
+	playing.waitEOF()
+
+	// Bob is still in the lobby and can use it.
+	waiting.send(pb.MsgHeartbeatReq, &pb.HeartbeatReq{ClientTimeMs: 1})
+	waiting.expect(pb.MsgHeartbeatRes)
+	// Alice's connection ended, so her room is gone from the lobby; bob's is still there.
+	waitForRooms(t, waiting, 1)
+
+	// With the game server gone, bob's game cannot start; his room opens again.
+	waiting.send(pb.MsgStartGameReq, nil)
+	waiting.expectError(pb.ErrNoGameServer)
+	waitForRooms(t, waiting, 1)
+	waiting.send(pb.MsgHeartbeatReq, &pb.HeartbeatReq{ClientTimeMs: 2})
+	waiting.expect(pb.MsgHeartbeatRes)
+	_ = waitingRoom
+}
+
+// waitForRooms polls the lobby until it lists n rooms. Seats are released
+// asynchronously (the gateway reports a failed enter after the lobby booked it).
+func waitForRooms(t *testing.T, c *testClient, n int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		c.send(pb.MsgListRoomsReq, nil)
+		list := recv[pb.ListRoomsRes](c, pb.MsgListRoomsRes)
+		if len(list.Rooms) == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lobby lists %d rooms, want %d", len(list.Rooms), n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Logging in puts the player in the lobby, not in a room: they can list rooms
+// but room traffic is refused until they create or join one.
+func TestPlayersWaitInLobbyAfterLogin(t *testing.T) {
+	s := startStack(t, gateway.Config{})
+	c := s.connect(t, "alice")
+	c.send(pb.MsgListRoomsReq, nil)
+	if list := recv[pb.ListRoomsRes](c, pb.MsgListRoomsRes); len(list.Rooms) != 0 {
+		t.Fatalf("unexpected rooms: %+v", list)
+	}
+	c.send(pb.MsgMoveReq, &pb.MoveReq{Dx: 1})
+	c.expectError(pb.ErrNotInRoom)
+	c.send(pb.MsgLeaveRoomReq, nil)
+	c.expectError(pb.ErrNotInRoom)
+
+	// After leaving a room the player is back in the lobby and can enter another.
+	c.send(pb.MsgCreateRoomReq, &pb.CreateRoomReq{Name: "one"})
+	first := recv[pb.JoinedRes](c, pb.MsgJoinedRes)
+	c.send(pb.MsgCreateRoomReq, &pb.CreateRoomReq{Name: "again"})
+	c.expectError(pb.ErrAlreadyInRoom)
+	c.send(pb.MsgLeaveRoomReq, nil)
+	c.expect(pb.MsgLeftRes)
+	c.send(pb.MsgMoveReq, &pb.MoveReq{Dx: 1})
+	c.expectError(pb.ErrNotInRoom)
+	c.send(pb.MsgCreateRoomReq, &pb.CreateRoomReq{Name: "two"})
+	second := recv[pb.JoinedRes](c, pb.MsgJoinedRes)
+	if second.Room.Id == first.Room.Id {
+		t.Fatalf("a new room reused ID %s", first.Room.Id)
+	}
+}
+
+// The lobby mirrors its rooms into the store: a row when a room is created,
+// the participant count as people come and go, and status 0 once it is empty.
+func TestLobbyPersistsRooms(t *testing.T) {
+	s := startStack(t, gateway.Config{})
+
+	alice := s.connect(t, "1001") // numeric player IDs are stored as the creator's uid
+	alice.send(pb.MsgCreateRoomReq, &pb.CreateRoomReq{Name: "arena", MaxPlayers: 4})
+	joined := recv[pb.JoinedRes](alice, pb.MsgJoinedRes)
+	roomID, err := strconv.ParseUint(joined.Room.Id, 10, 64)
+	if err != nil {
+		t.Fatalf("room ID %q is not the numeric database ID", joined.Room.Id)
+	}
+	waitForRow(t, s.rooms, roomID, func(r store.MemoryRoom) bool {
+		return r.Name == "arena" && r.UID == 1001 && r.Participants == 1 && r.Status == store.StatusActive
+	})
+
+	bob := s.connect(t, "bob")
+	bob.send(pb.MsgJoinRoomReq, &pb.JoinRoomReq{RoomId: joined.Room.Id})
+	bob.expect(pb.MsgJoinedRes)
+	waitForRow(t, s.rooms, roomID, func(r store.MemoryRoom) bool { return r.Participants == 2 })
+
+	bob.send(pb.MsgLeaveRoomReq, nil)
+	bob.expect(pb.MsgLeftRes)
+	waitForRow(t, s.rooms, roomID, func(r store.MemoryRoom) bool { return r.Participants == 1 })
+
+	// Disconnecting is the same as leaving; the last one out deactivates the room.
+	alice.conn.Close()
+	waitForRow(t, s.rooms, roomID, func(r store.MemoryRoom) bool {
+		return r.Status == store.StatusInactive && r.Participants == 0
+	})
+}
+
+func TestSeveralLobbyServersShareRooms(t *testing.T) {
+	s := startStack(t, gateway.Config{})
+	gw2 := s.addLobby("lobby-2") // a second lobby server starts while rooms may exist
+
+	alice := s.connect(t, "alice")
+	roomID := alice.createRoom("shared")
+
+	bob := dialAddr(t, gw2)
+	bob.login("bob")
+	bob.send(pb.MsgListRoomsReq, nil)
+	list := recv[pb.ListRoomsRes](bob, pb.MsgListRoomsRes)
+	if len(list.Rooms) != 1 || list.Rooms[0].Id != roomID || list.Rooms[0].Players != 1 {
+		t.Fatalf("the second lobby does not see the first one's room: %+v", list)
+	}
+	bob.joinRoom(roomID)
+
+	// The seat count is shared too: the room (capacity 2) is full for a third
+	// player on either lobby server.
+	carol := s.connect(t, "carol")
+	carol.send(pb.MsgJoinRoomReq, &pb.JoinRoomReq{RoomId: roomID})
+	carol.expectError(pb.ErrRoomFull)
+
+	// Leaving through different lobby servers empties the room, which then
+	// drops out of everybody's list.
+	bob.send(pb.MsgLeaveRoomReq, nil)
+	bob.expect(pb.MsgLeftRes)
+	alice.send(pb.MsgLeaveRoomReq, nil)
+	alice.expect(pb.MsgLeftRes)
+	waitForRooms(t, carol, 0)
+}
+
+func TestUserLocationIsTracked(t *testing.T) {
+	s := startStack(t, gateway.Config{})
+	waitForLocation := func(user string, want registry.Location, present bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			got, ok := s.reg.User(user)
+			if ok == present && got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("user %s: location %+v (present=%v), want %+v (present=%v)", user, got, ok, want, present)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	inLobby := registry.Location{Type: "lobby", Server: "lobby-1", Lobby: "lobby-1"}
+	inGame := registry.Location{Type: "game", Server: "game-1", Lobby: "lobby-1"}
+
+	c := s.connect(t, "alice")
+	waitForLocation("alice", inLobby, true)
+
+	// A waiting room is still the lobby.
+	c.createRoom("")
+	waitForLocation("alice", inLobby, true)
+
+	c.send(pb.MsgStartGameReq, nil)
+	c.expect(pb.MsgMoveToRoomNoti)
+	waitForLocation("alice", inGame, true)
+	c.enterGame()
+	waitForLocation("alice", inGame, true)
+
+	c.send(pb.MsgLeaveRoomReq, nil)
+	c.expect(pb.MsgLeftRes)
+	waitForLocation("alice", inLobby, true)
+
+	c.conn.Close()
+	waitForLocation("alice", registry.Location{}, false)
+}
+
+// The game server announces itself in Redis when it starts and withdraws
+// when it stops. This goes through the real Redis client and RESP encoding.
+func TestGameServerRegistersInRedis(t *testing.T) {
+	rs, err := redistest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	reg, err := registry.OpenRedis(context.Background(), redis.Config{Addr: rs.Addr()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+
+	gs := game.NewServer(game.Config{
+		ListenAddr: "127.0.0.1:0", MaxRooms: 77, Name: "game-7", AdvertiseIP: "10.9.8.7", Registry: reg, Logger: quiet,
+	})
+	if err := gs.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- gs.Serve(ctx) }()
+
+	wantPort := strconv.Itoa(gs.Addr().(*net.TCPAddr).Port)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h := rs.Hash("server:game:game-7")
+		if h != nil {
+			if h["ip"] != "10.9.8.7" || h["port"] != wantPort || h["max_rooms"] != "77" || h["name"] != "game-7" || h["type"] != "game" {
+				t.Fatalf("registration = %v", h)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("game server never registered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := rs.Set("servers:game"); len(got) != 1 || got[0] != "game-7" {
+		t.Fatalf("servers:game = %v", got)
+	}
+
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if rs.Hash("server:game:game-7") != nil || len(rs.Set("servers:game")) != 0 {
+		t.Fatal("the registration was not removed on shutdown")
+	}
+}
+
+// If the registration fails, the game server refuses to serve.
+func TestGameServerNeedsItsRegistration(t *testing.T) {
+	rs, err := redistest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := registry.OpenRedis(context.Background(), redis.Config{Addr: rs.Addr()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	rs.Close() // Redis goes away after the connection check
+
+	gs := game.NewServer(game.Config{ListenAddr: "127.0.0.1:0", Name: "game-x", Registry: reg, Logger: quiet})
+	if err := gs.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := gs.Serve(ctx); err == nil {
+		t.Fatal("Serve returned nil although the registration failed")
+	}
+}
+
+func waitForRow(t *testing.T, m *store.Memory, id uint64, ok func(store.MemoryRoom) bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if r, found := m.Snapshot()[id]; found && ok(r) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("room %d never reached the expected state: %+v", id, m.Snapshot()[id])
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -697,8 +1120,10 @@ func TestTrafficIsEncrypted(t *testing.T) {
 	c := dialAddr(t, rec.addr)
 	c.login("alice")
 	const room, chat = "hidden-room-name-xyz", "top-secret-chat-text-12345"
-	c.send(pb.MsgCreateRoomReq, &pb.CreateRoomReq{Name: room})
-	c.expect(pb.MsgJoinedRes)
+	c.createRoom(room)
+	c.send(pb.MsgStartGameReq, nil)
+	c.expect(pb.MsgMoveToRoomNoti)
+	c.enterGame()
 	c.send(pb.MsgChatReq, &pb.ChatReq{Text: chat})
 	c.expect(pb.MsgChatNoti) // the echo proves the bytes have crossed the relay both ways
 

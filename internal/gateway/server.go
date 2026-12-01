@@ -1,12 +1,20 @@
 // Package gateway terminates client TCP connections, authenticates them and
-// relays game messages to the game server over a single framed TCP link.
+// relays messages to the lobby server and to the game servers, each over a
+// single framed TCP link.
 //
 // Clients speak length-prefixed protobuf packets (see package packet). The
 // gateway dispatches them by message ID: IDs below 1000 (login, heartbeat)
-// are handled here, everything else is forwarded to the game server without
-// being decoded. A successful login also performs the key exchange: from the
-// packet after LOGIN_RES on, everything between client and gateway is
-// encrypted (package secure); the link to the game server stays plaintext.
+// are handled here, everything else is forwarded without being decoded.
+// After login a client waits in the lobby server: lobby messages (1000-1099)
+// go there. When the lobby has started a game for the client's room it tells
+// the client to move; the client then sends ENTER_GAME_REQ, and the gateway
+// finds the game server in Redis (the player's location there was set by the
+// lobby), attaches the session to it and from then on sends the room messages
+// (1100-1199) there. The game server decides whether the player may enter. A
+// client that leaves, or is turned away, is back in the lobby.
+// A successful login also performs the key exchange: from the packet after
+// LOGIN_RES on, everything between client and gateway is encrypted (package
+// secure); the links to the backends stay plaintext.
 package gateway
 
 import (
@@ -21,16 +29,21 @@ import (
 	"github.com/lemigeo/go-socket/internal/link"
 	"github.com/lemigeo/go-socket/internal/packet"
 	"github.com/lemigeo/go-socket/internal/pb"
+	"github.com/lemigeo/go-socket/internal/registry"
 	"github.com/lemigeo/go-socket/internal/router"
 	"github.com/lemigeo/go-socket/internal/secure"
 )
 
 // Config configures the gateway. Zero values select defaults, except Auth and
-// BackendAddr which are required.
+// LobbyAddr which are required.
 type Config struct {
-	ListenAddr  string // public address for clients
-	BackendAddr string // game server address
-	Auth        Authenticator
+	ListenAddr string // public address for clients
+	LobbyAddr  string // lobby server address
+	Auth       Authenticator
+	// Registry is where the gateway finds the game server of a player (and
+	// that server's address). Defaults to a private in-memory registry, in
+	// which no game server is ever found.
+	Registry registry.Registry
 
 	MaxMessageSize int           // largest client packet body (msg_id + payload) in bytes
 	LoginTimeout   time.Duration // time a new connection has to log in
@@ -72,6 +85,9 @@ func (c *Config) setDefaults() {
 	if c.LinkQueue <= 0 {
 		c.LinkQueue = 4096
 	}
+	if c.Registry == nil {
+		c.Registry = registry.NewMemory()
+	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
@@ -79,13 +95,17 @@ func (c *Config) setDefaults() {
 
 // Server is the gateway.
 type Server struct {
-	cfg     Config
-	log     *slog.Logger
-	ln      net.Listener
-	backend *backend
-	routes  *router.Router[*client]
+	cfg    Config
+	log    *slog.Logger
+	ln     net.Listener
+	lobby  *backend
+	routes *router.Router[*client]
+	ctx    context.Context // set by Serve; the game links stop with it
 
 	nextID atomic.Uint64
+
+	gmu   sync.Mutex
+	games map[string]*gameLink // by game server name
 
 	mu      sync.Mutex
 	clients map[uint64]*client
@@ -98,16 +118,19 @@ func New(cfg Config) *Server {
 		cfg:     cfg,
 		log:     cfg.Logger,
 		clients: make(map[uint64]*client),
+		games:   make(map[string]*gameLink),
 		routes:  router.New[*client](),
 	}
-	s.backend = &backend{
-		addr:    cfg.BackendAddr,
+	// Without the lobby no session can exist, so its loss ends every
+	// connection. Without a game server only the clients attached to it are lost.
+	s.lobby = &backend{
+		name:    "lobby",
+		addr:    cfg.LobbyAddr,
 		queue:   cfg.LinkQueue,
 		log:     cfg.Logger,
-		onFrame: s.dispatch,
+		onFrame: s.dispatchLobby,
 		onDown:  s.closeAllClients,
 	}
-
 	// Message ID -> handler. Before login only LoginReq gets through.
 	s.routes.Use(requireLogin)
 	s.routes.Handle(pb.MsgLoginReq, router.Typed(s.handleLogin))
@@ -150,13 +173,13 @@ func (s *Server) handleLogin(c *client, req *pb.LoginReq) error {
 		payload: pb.MustMarshal(&pb.LoginRes{ServerPub: serverPub}),
 		enable:  send,
 	})
-	if !s.backend.send(link.Frame{Kind: link.KindConnect, Session: c.id, Payload: []byte(playerID)}) {
-		return failFatal(pb.ErrServerUnavailable, "game server unavailable")
+	if !s.lobby.send(link.Frame{Kind: link.KindConnect, Session: c.id, Payload: []byte(playerID)}) {
+		return failFatal(pb.ErrServerUnavailable, "lobby server unavailable")
 	}
 	c.loggedIn, c.playerID = true, playerID
 	c.recv = recv // from here on the client's packets must be encrypted
 	s.log.Debug("client logged in", "player", playerID, "session", c.id)
-	return nil // the game server answers with WelcomeRes
+	return nil // the lobby server answers with WelcomeRes
 }
 
 func (s *Server) handleHeartbeat(c *client, req *pb.HeartbeatReq) error {
@@ -167,14 +190,80 @@ func (s *Server) handleHeartbeat(c *client, req *pb.HeartbeatReq) error {
 	return nil
 }
 
-// forward is the fallback: game IDs go to the game server untouched, anything
-// else is not a message a client may send.
+// forward is the fallback: lobby IDs go to the lobby server, room IDs to the
+// game server the client is attached to, all untouched. ENTER_GAME_REQ is
+// handled here. Anything else is not a message a client may send.
 func (s *Server) forward(c *client, m router.Msg) error {
 	if !pb.IsGameMsg(m.ID) {
 		return router.ErrUnknownMessage
 	}
-	if !s.backend.send(link.Frame{Kind: link.KindData, Session: c.id, MsgID: m.ID, Payload: m.Payload}) {
-		return failFatal(pb.ErrServerUnavailable, "game server unavailable")
+	game := c.gameBackend()
+	switch {
+	case m.ID == pb.MsgEnterGameReq:
+		return s.enterGame(c)
+	case m.ID == pb.MsgLeaveRoomReq && game != nil:
+		return s.leaveRoom(c)
+	case pb.IsRoomMsg(m.ID) && game != nil:
+		if !game.send(link.Frame{Kind: link.KindData, Session: c.id, MsgID: m.ID, Payload: m.Payload}) {
+			return failFatal(pb.ErrServerUnavailable, "game server unavailable")
+		}
+		return nil
+	}
+	// Lobby messages, and room messages from a client that is not in a game
+	// (the lobby answers those with NOT_IN_ROOM).
+	if !s.lobby.send(link.Frame{Kind: link.KindData, Session: c.id, MsgID: m.ID, Payload: m.Payload}) {
+		return failFatal(pb.ErrServerUnavailable, "lobby server unavailable")
+	}
+	return nil
+}
+
+// leaveRoom takes the client out of the game: the game server drops the
+// player and the lobby books the seat back and confirms with LEFT_RES. Both
+// frames are queued here, in order, so a request that follows is handled by
+// the lobby after the seat is released.
+func (s *Server) leaveRoom(c *client) error {
+	game := c.detach()
+	if game == nil {
+		return nil
+	}
+	game.send(link.Frame{Kind: link.KindLeave, Session: c.id})
+	if !s.lobby.send(link.Frame{Kind: link.KindLeave, Session: c.id}) {
+		return failFatal(pb.ErrServerUnavailable, "lobby server unavailable")
+	}
+	return nil
+}
+
+// enterGame answers ENTER_GAME_REQ. The player's place in Redis says which
+// game server to go to; it was set when the lobby started the game. Whether
+// the player may actually enter is the game server's call.
+func (s *Server) enterGame(c *client) error {
+	if c.gameBackend() != nil {
+		return fail(pb.ErrAlreadyInRoom, "already in the game")
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, lookupTimeout)
+	defer cancel()
+	loc, ok, err := s.cfg.Registry.GetUserLocation(ctx, c.playerID)
+	switch {
+	case err != nil:
+		s.log.Warn("cannot look up the player's game", "player", c.playerID, "err", err)
+		return fail(pb.ErrServerUnavailable, "cannot look up the game")
+	case !ok || loc.Type != registry.TypeGame || loc.Server == "":
+		return fail(pb.ErrNotAttendee, "there is no game to enter")
+	}
+	b := s.gameBackend(ctx, loc.Server)
+	if b == nil {
+		// The place in Redis points at a game server that is gone.
+		_ = s.cfg.Registry.ReturnToLobby(ctx, c.playerID)
+		return fail(pb.ErrServerUnavailable, "game server unavailable")
+	}
+	if !c.attach(b) {
+		return nil // the connection ended meanwhile
+	}
+	en := link.Enter{PlayerID: c.playerID}
+	if !b.send(link.Frame{Kind: link.KindEnter, Session: c.id, Payload: en.Marshal()}) {
+		c.detachFrom(b)
+		_ = s.cfg.Registry.ReturnToLobby(ctx, c.playerID)
+		return fail(pb.ErrServerUnavailable, "game server unavailable")
 	}
 	return nil
 }
@@ -191,19 +280,28 @@ func (s *Server) Listen() error {
 
 func (s *Server) Addr() net.Addr { return s.ln.Addr() }
 
-// BackendUp reports whether the link to the game server is established.
-func (s *Server) BackendUp() bool { return s.backend.up() }
+// BackendUp reports whether the link to the lobby server is established.
+func (s *Server) BackendUp() bool { return s.lobby.up() }
+
+// GameUp reports whether the link to the named game server is established.
+func (s *Server) GameUp(name string) bool {
+	s.gmu.Lock()
+	g := s.games[name]
+	s.gmu.Unlock()
+	return g != nil && g.b.up()
+}
 
 // Serve accepts clients until ctx is cancelled.
 func (s *Server) Serve(ctx context.Context) error {
-	go s.backend.run(ctx)
+	s.ctx = ctx
+	go s.lobby.run(ctx)
 
 	go func() {
 		<-ctx.Done()
 		s.ln.Close()
 	}()
 
-	s.log.Info("gateway listening", "addr", s.ln.Addr().String(), "backend", s.cfg.BackendAddr)
+	s.log.Info("gateway listening", "addr", s.ln.Addr().String(), "lobby", s.cfg.LobbyAddr)
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
@@ -229,8 +327,8 @@ func (s *Server) accept(conn net.Conn) {
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 	switch {
-	case !s.backend.up():
-		s.reject(conn, pb.ErrServerUnavailable, "game server unavailable")
+	case !s.lobby.up():
+		s.reject(conn, pb.ErrServerUnavailable, "lobby server unavailable")
 		return
 	case s.clientCount() >= s.cfg.MaxClients:
 		s.reject(conn, pb.ErrServerFull, "server full")
@@ -265,9 +363,9 @@ func (s *Server) reject(conn net.Conn, code pb.ErrorCode, msg string) {
 	}()
 }
 
-// dispatch routes a frame from the game server to the right client. It runs
-// on the backend link's reader goroutine.
-func (s *Server) dispatch(f link.Frame) {
+// dispatchLobby routes a frame from the lobby server to the right client. It
+// runs on the lobby link's reader goroutine.
+func (s *Server) dispatchLobby(f link.Frame) {
 	c := s.lookup(f.Session)
 	if c == nil {
 		return
@@ -277,6 +375,27 @@ func (s *Server) dispatch(f link.Frame) {
 		c.enqueue(f.MsgID, f.Payload)
 	case link.KindDisconnect:
 		c.closeWith(nil)
+	}
+}
+
+// dispatchGame returns the handler for the frames of game server b. It runs on
+// that link's reader goroutine. Frames for a client that is not attached to b
+// are dropped, so a stale game link cannot talk to a client.
+func (s *Server) dispatchGame(b *backend) func(link.Frame) {
+	return func(f link.Frame) {
+		c := s.lookup(f.Session)
+		if c == nil || c.gameBackend() != b {
+			return
+		}
+		switch f.Kind {
+		case link.KindData:
+			c.enqueue(f.MsgID, f.Payload)
+		case link.KindLeave:
+			// The game server turned the player away: back to the lobby.
+			c.detachFrom(b)
+		case link.KindDisconnect:
+			c.closeWith(nil)
+		}
 	}
 }
 
@@ -304,10 +423,21 @@ func (s *Server) clientCount() int {
 	return len(s.clients)
 }
 
-// closeAllClients is used when the game server link drops or the gateway
-// shuts down: sessions on the game server are gone, so clients must
+// closeAllClients is used when the lobby server link drops or the gateway
+// shuts down: sessions on the lobby server are gone, so clients must
 // reconnect and log in again.
 func (s *Server) closeAllClients() {
+	s.closeClients(func(*client) bool { return true }, "lobby server unavailable")
+}
+
+// closeGameClients is used when the link to game server b drops: the clients
+// attached to it lose their game and must log in again; the others are not
+// affected.
+func (s *Server) closeGameClients(b *backend) {
+	s.closeClients(func(c *client) bool { return c.gameBackend() == b }, "game server unavailable")
+}
+
+func (s *Server) closeClients(match func(*client) bool, reason string) {
 	s.mu.Lock()
 	all := make([]*client, 0, len(s.clients))
 	for _, c := range s.clients {
@@ -315,6 +445,8 @@ func (s *Server) closeAllClients() {
 	}
 	s.mu.Unlock()
 	for _, c := range all {
-		c.closeWith(&pb.ErrorRes{Code: pb.ErrServerUnavailable, Message: "game server unavailable"})
+		if match(c) {
+			c.closeWith(&pb.ErrorRes{Code: pb.ErrServerUnavailable, Message: reason})
+		}
 	}
 }

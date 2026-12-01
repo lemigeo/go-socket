@@ -46,6 +46,14 @@ type client struct {
 	playerID string
 	recv     *secure.Cipher
 
+	// mu guards game and gone. game is the game server the session is
+	// attached to (from the client's ENTER_GAME_REQ until it leaves or the
+	// game server turns it away); gone is set when the connection ends, so a
+	// late attach cannot bind a dead session to a game server.
+	mu   sync.Mutex
+	game *backend
+	gone bool
+
 	send chan outMsg
 	done chan struct{} // closed when a graceful close has begun
 
@@ -106,13 +114,67 @@ func (c *client) run() {
 	c.readLoop()
 
 	c.srv.unregister(c)
+	game := c.markGone()
 	if c.loggedIn {
-		c.srv.backend.send(link.Frame{Kind: link.KindDisconnect, Session: c.id})
+		c.srv.lobby.send(link.Frame{Kind: link.KindDisconnect, Session: c.id})
+	}
+	if game != nil {
+		game.send(link.Frame{Kind: link.KindDisconnect, Session: c.id})
 	}
 	c.closeWith(nil)
 	<-writerDone
 	c.hardClose.Stop()
 	c.conn.Close()
+}
+
+// markGone records that the connection ended and returns the game server the
+// session was attached to at that point, if any.
+func (c *client) markGone() *backend {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gone = true
+	g := c.game
+	c.game = nil
+	return g
+}
+
+// gameBackend returns the game server the session is attached to, or nil.
+func (c *client) gameBackend() *backend {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.game
+}
+
+// attach binds the session to a game server. It fails if the connection has
+// ended or the session is attached already.
+func (c *client) attach(b *backend) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gone || c.game != nil {
+		return false
+	}
+	c.game = b
+	return true
+}
+
+// detach unbinds the session and returns the game server it was attached to.
+func (c *client) detach() *backend {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g := c.game
+	c.game = nil
+	return g
+}
+
+// detachFrom unbinds the session if it is attached to b.
+func (c *client) detachFrom(b *backend) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.game != b {
+		return false
+	}
+	c.game = nil
+	return true
 }
 
 func (c *client) readLoop() {
@@ -310,6 +372,9 @@ type gwError struct {
 func (e *gwError) Error() string { return e.code.String() + ": " + e.msg }
 
 func failFatal(code pb.ErrorCode, msg string) error { return &gwError{code, msg, true} }
+
+// fail is an error the client is told about; the connection stays open.
+func fail(code pb.ErrorCode, msg string) error { return &gwError{code, msg, false} }
 
 // reply turns a handler error into an ErrorRes for the client.
 func (c *client) reply(id uint16, err error) {
