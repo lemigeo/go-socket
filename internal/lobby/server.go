@@ -37,6 +37,11 @@ type Config struct {
 	// players that another lobby server moved.
 	NoticeInterval time.Duration
 
+	// Game is the game this lobby server's rooms are played in; only game
+	// servers that run it are asked for rooms. Empty: any game server. A
+	// product with several games runs a lobby (and a room table) per game.
+	Game string
+
 	// Rooms is the shared room list. Defaults to a private in-memory store,
 	// which is not shared with other lobby servers and forgets everything on exit.
 	Rooms store.Rooms

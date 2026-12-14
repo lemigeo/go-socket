@@ -17,7 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lemigeo/go-socket/internal/game"
+	"github.com/lemigeo/go-socket/games/sandbox"
+	"github.com/lemigeo/go-socket/internal/gamehost"
 	"github.com/lemigeo/go-socket/internal/gateway"
 	"github.com/lemigeo/go-socket/internal/lobby"
 	"github.com/lemigeo/go-socket/internal/packet"
@@ -40,6 +41,27 @@ type stack struct {
 	rooms     *store.Memory      // what the lobbies persisted (stands in for MySQL)
 	reg       *registry.Memory   // Redis: user locations, game servers, room members
 	capacity  int                // players per room on the lobby servers
+	lobbyGame string             // the Game of lobby servers added later with addLobby
+
+	// The integration tests (integration_test.go) run on real stores instead.
+	regIface   registry.Registry
+	roomsIface store.Rooms
+}
+
+// registry returns the Redis stand-in or, in an integration test, the real one.
+func (s *stack) registry() registry.Registry {
+	if s.regIface != nil {
+		return s.regIface
+	}
+	return s.reg
+}
+
+// roomStore returns the room table stand-in or the real one.
+func (s *stack) roomStore() store.Rooms {
+	if s.roomsIface != nil {
+		return s.roomsIface
+	}
+	return s.rooms
 }
 
 // startStack starts a gateway, a lobby server ("lobby-1", rooms of two) and a
@@ -49,12 +71,12 @@ func startStack(t *testing.T, gwCfg gateway.Config) *stack {
 }
 
 // startStackWith is startStack with a chance to change the game server's config.
-func startStackWith(t *testing.T, gwCfg gateway.Config, gameCfg func(*game.Config)) *stack {
+func startStackWith(t *testing.T, gwCfg gateway.Config, gameCfg func(*gamehost.Config)) *stack {
 	return startStackSized(t, gwCfg, gameCfg, 2)
 }
 
 // startStackSized is startStackWith with the room capacity of the lobby servers.
-func startStackSized(t *testing.T, gwCfg gateway.Config, gameCfg func(*game.Config), capacity int) *stack {
+func startStackSized(t *testing.T, gwCfg gateway.Config, gameCfg func(*gamehost.Config), capacity int) *stack {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -63,7 +85,7 @@ func startStackSized(t *testing.T, gwCfg gateway.Config, gameCfg func(*game.Conf
 	s.stopGame = s.addGameServer("game-1", gameCfg)
 
 	ls := lobby.NewServer(lobby.Config{
-		ListenAddr: "127.0.0.1:0", MaxRoomPlayers: capacity, Rooms: s.rooms, Name: "lobby-1", Registry: s.reg,
+		ListenAddr: "127.0.0.1:0", MaxRoomPlayers: capacity, Rooms: s.roomStore(), Name: "lobby-1", Registry: s.registry(),
 		NoticeInterval: 10 * time.Millisecond, Logger: quiet,
 	})
 	if err := ls.Listen(); err != nil {
@@ -79,15 +101,15 @@ func startStackSized(t *testing.T, gwCfg gateway.Config, gameCfg func(*game.Conf
 
 // addGameServer starts another game server in the shared registry and returns
 // the function that stops it. The gateways find it through the registry.
-func (s *stack) addGameServer(name string, mutate func(*game.Config)) context.CancelFunc {
+func (s *stack) addGameServer(name string, mutate func(*gamehost.Config)) context.CancelFunc {
 	s.t.Helper()
-	cfg := game.Config{
-		ListenAddr: "127.0.0.1:0", TickRate: 50, Name: name, AdvertiseIP: "127.0.0.1", Registry: s.reg, Logger: quiet,
+	cfg := gamehost.Config{
+		Game: sandbox.New(), ListenAddr: "127.0.0.1:0", TickRate: 50, Name: name, AdvertiseIP: "127.0.0.1", Registry: s.registry(), Logger: quiet,
 	}
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	gs := game.NewServer(cfg)
+	gs := gamehost.NewServer(cfg)
 	if err := gs.Listen(); err != nil {
 		s.t.Fatal(err)
 	}
@@ -95,8 +117,12 @@ func (s *stack) addGameServer(name string, mutate func(*game.Config)) context.Ca
 	go gs.Serve(ctx)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		if _, ok := s.reg.Server(registry.TypeGame, name); ok {
-			return stop
+		if list, err := s.registry().ListServers(context.Background(), registry.TypeGame); err == nil {
+			for _, info := range list {
+				if info.Name == name {
+					return stop
+				}
+			}
 		}
 		if time.Now().After(deadline) {
 			s.t.Fatalf("game server %s never registered", name)
@@ -110,7 +136,7 @@ func (s *stack) addGameServer(name string, mutate func(*game.Config)) context.Ca
 func (s *stack) addLobby(name string) string {
 	s.t.Helper()
 	ls := lobby.NewServer(lobby.Config{
-		ListenAddr: "127.0.0.1:0", MaxRoomPlayers: s.capacity, Rooms: s.rooms, Name: name, Registry: s.reg,
+		ListenAddr: "127.0.0.1:0", MaxRoomPlayers: s.capacity, Game: s.lobbyGame, Rooms: s.roomStore(), Name: name, Registry: s.registry(),
 		NoticeInterval: 10 * time.Millisecond, Logger: quiet,
 	})
 	if err := ls.Listen(); err != nil {
@@ -124,7 +150,7 @@ func (s *stack) startGateway(lobbyAddr string, cfg gateway.Config) string {
 	s.t.Helper()
 	cfg.ListenAddr = "127.0.0.1:0"
 	cfg.LobbyAddr = lobbyAddr
-	cfg.Registry = s.reg
+	cfg.Registry = s.registry()
 	cfg.Logger = quiet
 	if cfg.Auth == nil {
 		cfg.Auth = gateway.DevAuth{}
@@ -941,7 +967,7 @@ func TestUserLocationIsTracked(t *testing.T) {
 		}
 	}
 	inLobby := registry.Location{Type: "lobby", Server: "lobby-1", Lobby: "lobby-1"}
-	inGame := registry.Location{Type: "game", Server: "game-1", Lobby: "lobby-1"}
+	inGame := registry.Location{Type: "game", Server: "game-1", Lobby: "lobby-1", Room: "1"}
 
 	c := s.connect(t, "alice")
 	waitForLocation("alice", inLobby, true)
@@ -978,8 +1004,8 @@ func TestGameServerRegistersInRedis(t *testing.T) {
 	}
 	defer reg.Close()
 
-	gs := game.NewServer(game.Config{
-		ListenAddr: "127.0.0.1:0", MaxRooms: 77, Name: "game-7", AdvertiseIP: "10.9.8.7", Registry: reg, Logger: quiet,
+	gs := gamehost.NewServer(gamehost.Config{
+		Game: sandbox.New(), ListenAddr: "127.0.0.1:0", MaxRooms: 77, Name: "game-7", AdvertiseIP: "10.9.8.7", Registry: reg, Logger: quiet,
 	})
 	if err := gs.Listen(); err != nil {
 		t.Fatal(err)
@@ -1029,7 +1055,7 @@ func TestGameServerNeedsItsRegistration(t *testing.T) {
 	defer reg.Close()
 	rs.Close() // Redis goes away after the connection check
 
-	gs := game.NewServer(game.Config{ListenAddr: "127.0.0.1:0", Name: "game-x", Registry: reg, Logger: quiet})
+	gs := gamehost.NewServer(gamehost.Config{Game: sandbox.New(), ListenAddr: "127.0.0.1:0", Name: "game-x", Registry: reg, Logger: quiet})
 	if err := gs.Listen(); err != nil {
 		t.Fatal(err)
 	}

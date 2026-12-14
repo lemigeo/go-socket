@@ -40,14 +40,20 @@ func Unmarshal(b []byte, m Message) error { return proto.Unmarshal(b, m) }
 // Message IDs. They are the MsgId enum of game.proto as uint16, which is the
 // width of the field on the wire.
 //
-// Ranges: 1-999 gateway, 1000-1099 lobby, 1100-1199 room.
+// Ranges: 1-999 gateway, 1000-1099 lobby, 1100-1999 room. The room range is
+// split between the games, 100 IDs each: 1100-1199 sandbox, 1200-1299 sanctum.
+// The next game takes the next hundred. The gateway sends the whole room range
+// to the game server; the game answers what it does not know.
 const (
 	// Gateway.
-	MsgLoginReq     = uint16(MsgId_LOGIN_REQ)
-	MsgHeartbeatReq = uint16(MsgId_HEARTBEAT_REQ)
-	MsgHeartbeatRes = uint16(MsgId_HEARTBEAT_RES)
-	MsgLoginRes     = uint16(MsgId_LOGIN_RES)
-	MsgErrorRes     = uint16(MsgId_ERROR_RES)
+	MsgLoginReq       = uint16(MsgId_LOGIN_REQ)
+	MsgHeartbeatReq   = uint16(MsgId_HEARTBEAT_REQ)
+	MsgHeartbeatRes   = uint16(MsgId_HEARTBEAT_RES)
+	MsgTokenUpdateReq = uint16(MsgId_TOKEN_UPDATE_REQ)
+	MsgUserInfoReq    = uint16(MsgId_USER_INFO_REQ)
+	MsgUserInfoRes    = uint16(MsgId_USER_INFO_RES)
+	MsgLoginRes       = uint16(MsgId_LOGIN_RES)
+	MsgErrorRes       = uint16(MsgId_ERROR_RES)
 
 	// Lobby.
 	MsgWelcomeRes      = uint16(MsgId_WELCOME_RES)
@@ -73,6 +79,18 @@ const (
 	MsgPlayerJoinedNoti = uint16(MsgId_PLAYER_JOINED_NOTI)
 	MsgPlayerLeftNoti   = uint16(MsgId_PLAYER_LEFT_NOTI)
 	MsgStateNoti        = uint16(MsgId_STATE_NOTI)
+
+	// Room: sanctum.
+	MsgSanctumStartReq  = uint16(MsgId_SANCTUM_START_REQ)
+	MsgSanctumPlaceReq  = uint16(MsgId_SANCTUM_PLACE_REQ)
+	MsgSanctumActReq    = uint16(MsgId_SANCTUM_ACT_REQ)
+	MsgSanctumLeaveReq  = uint16(MsgId_SANCTUM_LEAVE_REQ)
+	MsgSanctumRoomNoti  = uint16(MsgId_SANCTUM_ROOM_NOTI)
+	MsgSanctumMapNoti   = uint16(MsgId_SANCTUM_MAP_NOTI)
+	MsgSanctumPlacedRes = uint16(MsgId_SANCTUM_PLACED_RES)
+	MsgSanctumTurnNoti  = uint16(MsgId_SANCTUM_TURN_NOTI)
+	MsgSanctumActNoti   = uint16(MsgId_SANCTUM_ACT_NOTI)
+	MsgSanctumEndNoti   = uint16(MsgId_SANCTUM_END_NOTI)
 )
 
 // Error codes, under the names the rest of the code uses.
@@ -96,12 +114,14 @@ const (
 	ErrGameStarted       = ErrorCode_ERR_GAME_STARTED
 	ErrNotAttendee       = ErrorCode_ERR_NOT_ATTENDEE
 	ErrNoGameServer      = ErrorCode_ERR_NO_GAME_SERVER
+	ErrServiceDenied     = ErrorCode_ERR_SERVICE_DENIED
+	ErrQuotaExceeded     = ErrorCode_ERR_QUOTA_EXCEEDED
 )
 
 const (
 	gameMin = 1000
 	roomMin = 1100
-	roomMax = 1199
+	roomMax = 1999
 )
 
 // IsGameMsg reports whether id belongs to the game server (lobby or room).
@@ -115,11 +135,14 @@ func IsRoomMsg(id uint16) bool { return id >= roomMin && id <= roomMax }
 // nil constructor means the message has no body. A test checks that every
 // MsgId in game.proto appears here.
 var newMessage = map[uint16]func() Message{
-	MsgLoginReq:     func() Message { return new(LoginReq) },
-	MsgHeartbeatReq: func() Message { return new(HeartbeatReq) },
-	MsgHeartbeatRes: func() Message { return new(HeartbeatRes) },
-	MsgLoginRes:     func() Message { return new(LoginRes) },
-	MsgErrorRes:     func() Message { return new(ErrorRes) },
+	MsgLoginReq:       func() Message { return new(LoginReq) },
+	MsgHeartbeatReq:   func() Message { return new(HeartbeatReq) },
+	MsgHeartbeatRes:   func() Message { return new(HeartbeatRes) },
+	MsgLoginRes:       func() Message { return new(LoginRes) },
+	MsgErrorRes:       func() Message { return new(ErrorRes) },
+	MsgTokenUpdateReq: func() Message { return new(TokenUpdateReq) },
+	MsgUserInfoReq:    nil,
+	MsgUserInfoRes:    func() Message { return new(UserInfoRes) },
 
 	MsgWelcomeRes:      func() Message { return new(WelcomeRes) },
 	MsgListRoomsReq:    nil,
@@ -143,6 +166,17 @@ var newMessage = map[uint16]func() Message{
 	MsgPlayerJoinedNoti: func() Message { return new(PlayerEvent) },
 	MsgPlayerLeftNoti:   func() Message { return new(PlayerEvent) },
 	MsgStateNoti:        func() Message { return new(StateNoti) },
+
+	MsgSanctumStartReq:  nil,
+	MsgSanctumPlaceReq:  func() Message { return new(Cell) },
+	MsgSanctumActReq:    func() Message { return new(SanctumActReq) },
+	MsgSanctumLeaveReq:  nil,
+	MsgSanctumRoomNoti:  func() Message { return new(SanctumRoomNoti) },
+	MsgSanctumMapNoti:   func() Message { return new(SanctumMapNoti) },
+	MsgSanctumPlacedRes: func() Message { return new(Cell) },
+	MsgSanctumTurnNoti:  func() Message { return new(SanctumTurnNoti) },
+	MsgSanctumActNoti:   func() Message { return new(SanctumActNoti) },
+	MsgSanctumEndNoti:   func() Message { return new(SanctumEndNoti) },
 }
 
 // MsgName returns the proto enum name of id, or "MSG_<id>" if unknown.

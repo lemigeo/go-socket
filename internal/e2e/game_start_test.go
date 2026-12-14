@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lemigeo/go-socket/internal/game"
+	"github.com/lemigeo/go-socket/internal/gamehost"
 	"github.com/lemigeo/go-socket/internal/gateway"
 	"github.com/lemigeo/go-socket/internal/pb"
 	"github.com/lemigeo/go-socket/internal/registry"
@@ -174,7 +174,7 @@ func TestStartWithoutGameServer(t *testing.T) {
 // The game server with the fewest rooms gets the game, and a server that
 // turns the request down (its count in Redis was out of date) is skipped.
 func TestLeastBusyGameServerIsChosen(t *testing.T) {
-	s := startStackWith(t, gateway.Config{}, func(c *game.Config) { c.MaxRooms = 1 })
+	s := startStackWith(t, gateway.Config{}, func(c *gamehost.Config) { c.MaxRooms = 1 })
 	s.addGameServer("game-2", nil)
 	ctx := context.Background()
 	alice, bob, carol := s.connect(t, "alice"), s.connect(t, "bob"), s.connect(t, "carol")
@@ -267,7 +267,7 @@ func TestEnteringTwiceIsRefused(t *testing.T) {
 // is back in the lobby in Redis, a room nobody entered is closed, and a late
 // entry is refused.
 func TestUnusedReservationExpires(t *testing.T) {
-	s := startStackWith(t, gateway.Config{}, func(c *game.Config) { c.ReserveTTL = 300 * time.Millisecond })
+	s := startStackWith(t, gateway.Config{}, func(c *gamehost.Config) { c.ReserveTTL = 300 * time.Millisecond })
 	alice, bob := s.connect(t, "alice"), s.connect(t, "bob")
 	carol, dave := s.connect(t, "carol"), s.connect(t, "dave")
 

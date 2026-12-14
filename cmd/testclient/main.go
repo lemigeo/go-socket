@@ -10,6 +10,8 @@
 //	leave                     leave the current room
 //	move <dx> <dy>            set movement direction (0 0 to stop)
 //	chat <text>               chat in the room
+//	me                        your IAM account and service access (IAM login only)
+//	token <iam token>         give the gateway a new IAM access token (IAM login only)
 //	hb                        send a heartbeat now
 //	raw <id> [hex payload]    send any message ID with raw protobuf bytes
 //	quit
@@ -42,6 +44,8 @@ func main() {
 		addr   = flag.String("addr", "127.0.0.1:7000", "gateway TCP address")
 		player = flag.String("player", "alice", "player ID")
 		secret = flag.String("secret", "", "sign a login token with this secret (for gateways without -dev)")
+		iamTok = flag.String("iam-token", "", "IAM access token to log in with (for gateways with -iam-url); -org picks the organization")
+		org    = flag.String("org", "", "organization ID for the IAM login (only for accounts in several)")
 		quiet  = flag.Bool("quiet", false, "hide periodic state and heartbeat messages")
 	)
 	flag.Parse()
@@ -89,7 +93,10 @@ func main() {
 	}
 	// The login is the only packet sent in plaintext; it carries our
 	// ephemeral public key.
-	login := &pb.LoginReq{Token: token, ClientPub: hs.PublicKey()}
+	if *iamTok != "" {
+		token = *iamTok
+	}
+	login := &pb.LoginReq{Token: token, ClientPub: hs.PublicKey(), OrgId: *org}
 	loginBytes, err := pb.Marshal(login)
 	if err != nil {
 		fatal(err)
@@ -97,7 +104,7 @@ func main() {
 	if err := packet.Write(conn, pb.MsgLoginReq, loginBytes); err != nil {
 		fatal(err)
 	}
-	fmt.Fprintf(os.Stderr, "connected to %s as %s\ncommands: rooms | create [name] [max] | join <id> | start | enter | leave | move <dx> <dy> | chat <text> | hb | raw <id> [hex] | quit\n", *addr, *player)
+	fmt.Fprintf(os.Stderr, "connected to %s as %s\ncommands: rooms | create [name] [max] | join <id> | start | enter | leave | move <dx> <dy> | chat <text> | me | token <iam token> | sstart | place <x> <y> | act <x> <y> <skill 1-3> [tx ty] | sleave | hb | raw <id> [hex] | quit\n(sanctum: sstart starts the game, place chooses the start cell, act moves to x y and uses skill 1 strike, 2 diagonal, 3 smite at tx ty, sleave goes back to the lobby)\n", *addr, *player)
 
 	go func() {
 		br := bufio.NewReader(conn)
@@ -227,6 +234,31 @@ func parseCommand(line string) (id uint16, msg pb.Message, raw []byte, err error
 		return pb.MsgMoveReq, &pb.MoveReq{Dx: dx, Dy: dy}, nil, nil
 	case "chat":
 		return pb.MsgChatReq, &pb.ChatReq{Text: rest}, nil, nil
+	case "sstart":
+		return pb.MsgSanctumStartReq, nil, nil, nil
+	case "sleave":
+		return pb.MsgSanctumLeaveReq, nil, nil, nil
+	case "place":
+		var x, y int32
+		if _, e := fmt.Sscanf(rest, "%d %d", &x, &y); e != nil {
+			return 0, nil, nil, fmt.Errorf("usage: place <x> <y>")
+		}
+		return pb.MsgSanctumPlaceReq, &pb.Cell{X: x, Y: y}, nil, nil
+	case "act":
+		var x, y, skill, tx, ty int32 = 0, 0, 0, -1, -1
+		if n, _ := fmt.Sscanf(rest, "%d %d %d %d %d", &x, &y, &skill, &tx, &ty); n < 3 {
+			return 0, nil, nil, fmt.Errorf("usage: act <x> <y> <skill 1-3> [tx ty]")
+		}
+		return pb.MsgSanctumActReq, &pb.SanctumActReq{
+			Move: &pb.Cell{X: x, Y: y}, Skill: pb.SanctumSkill(skill), Target: &pb.Cell{X: tx, Y: ty},
+		}, nil, nil
+	case "me":
+		return pb.MsgUserInfoReq, nil, nil, nil
+	case "token":
+		if rest == "" {
+			return 0, nil, nil, fmt.Errorf("usage: token <iam access token>")
+		}
+		return pb.MsgTokenUpdateReq, &pb.TokenUpdateReq{Token: rest}, nil, nil
 	case "hb":
 		return pb.MsgHeartbeatReq, &pb.HeartbeatReq{ClientTimeMs: time.Now().UnixMilli()}, nil, nil
 	case "raw":

@@ -11,7 +11,7 @@ import (
 
 func TestCreateRoomRoundTrip(t *testing.T) {
 	for _, in := range []CreateRoom{
-		{RoomID: "7", RoomName: "arena", MaxPlayers: 4, Attendees: []string{"alice", "bob"}},
+		{RoomID: "7", RoomName: "arena", Game: "sanctum", Owner: "alice", MaxPlayers: 4, Attendees: []string{"alice", "bob"}},
 		{RoomID: "1", RoomName: "한글 방 🎮", MaxPlayers: 8, Attendees: []string{"플레이어-1"}},
 		{RoomID: "2", Attendees: []string{}},
 	} {
@@ -23,13 +23,13 @@ func TestCreateRoomRoundTrip(t *testing.T) {
 }
 
 func TestParseCreateRoomRejectsMalformedInput(t *testing.T) {
-	good := CreateRoom{RoomID: "7", RoomName: "arena", MaxPlayers: 4, Attendees: []string{"alice", "bob"}}.Marshal()
+	good := CreateRoom{RoomID: "7", RoomName: "arena", Game: "sandbox", MaxPlayers: 4, Attendees: []string{"alice", "bob"}}.Marshal()
 	for name, b := range map[string][]byte{
 		"empty":         nil,
 		"trailing byte": append(append([]byte{}, good...), 0),
 		"cut anywhere":  good[:len(good)-1],
 		"cut in header": good[:3],
-		"count too big": {0, 0, 0, 0, 0, 4, 0xFF, 0xFF}, // claims 65535 attendees
+		"count too big": {0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0xFF, 0xFF}, // claims 65535 attendees
 	} {
 		if _, err := ParseCreateRoom(b); err == nil {
 			t.Errorf("%s: no error", name)

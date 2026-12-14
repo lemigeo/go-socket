@@ -10,11 +10,15 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 
+	_ "github.com/go-sql-driver/mysql"
 	"github.com/lemigeo/go-socket/internal/gateway"
+	"github.com/lemigeo/go-socket/internal/iam"
 	"github.com/lemigeo/go-socket/internal/redis"
 	"github.com/lemigeo/go-socket/internal/registry"
+	"github.com/lemigeo/go-socket/internal/store"
 )
 
 func main() {
@@ -25,6 +29,10 @@ func main() {
 		redisPw  = flag.String("redis-password", os.Getenv("REDIS_PASSWORD"), "Redis password (default: $REDIS_PASSWORD)")
 		redisDB  = flag.Int("redis-db", envInt("REDIS_DB"), "Redis database number (default: $REDIS_DB)")
 		secret   = flag.String("secret", os.Getenv("GATEWAY_SECRET"), "HMAC secret for signed tokens (default: $GATEWAY_SECRET)")
+		iamURL   = flag.String("iam-url", os.Getenv("IAM_URL"), "IAM server address, e.g. http://iam:8080 (default: $IAM_URL). Players then log in with their IAM access token")
+		iamSvc   = flag.String("iam-service", envOr("IAM_SERVICE", "GAME"), "service code of the game in IAM (default: $IAM_SERVICE or GAME)")
+		iamUsage = flag.Int64("iam-usage-seconds", 180, "seconds of the service that entering a game charges to the player's plan; 0 charges nothing")
+		dsn      = flag.String("dsn", os.Getenv("GAME_DSN"), "MySQL DSN of the game database (default: $GAME_DSN); holds the IAM account <-> player ID table. Empty: kept in memory (local use only)")
 		dev      = flag.Bool("dev", false, "INSECURE: treat LoginReq.token as the player ID instead of verifying it")
 		debug    = flag.Bool("debug", false, "verbose logging")
 	)
@@ -36,20 +44,44 @@ func main() {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
-	var auth gateway.Authenticator
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var (
+		auth   gateway.Authenticator
+		iamCfg *gateway.IAM
+	)
 	switch {
 	case *dev:
 		log.Warn("dev auth enabled: any client can claim any player ID")
 		auth = gateway.DevAuth{}
+	case *iamURL != "":
+		var users store.Users
+		if *dsn != "" {
+			db, err := store.OpenMySQL(ctx, *dsn)
+			if err != nil {
+				log.Error("cannot open MySQL", "err", err)
+				os.Exit(1)
+			}
+			defer db.Close()
+			users = db
+		} else {
+			log.Warn("no -dsn / $GAME_DSN: IAM accounts get player IDs from memory, which restart from 1 on every start; local use only")
+			users = store.NewMemoryUsers()
+		}
+		iamCfg = &gateway.IAM{
+			Client:       &iam.Client{BaseURL: strings.TrimRight(*iamURL, "/")},
+			Users:        users,
+			Service:      *iamSvc,
+			UsageSeconds: *iamUsage,
+		}
+		log.Info("auth: IAM", "url", *iamURL, "service", *iamSvc, "usageSeconds", *iamUsage)
 	case *secret != "":
 		auth = gateway.HMACAuth{Secret: []byte(*secret)}
 	default:
-		log.Error("no authentication configured: set -secret (or $GATEWAY_SECRET), or pass -dev for local development")
+		log.Error("no authentication configured: set -iam-url (or $IAM_URL), -secret (or $GATEWAY_SECRET), or pass -dev for local development")
 		os.Exit(2)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	var reg registry.Registry // nil selects an empty in-memory registry
 	if *redisAdr != "" {
@@ -69,6 +101,7 @@ func main() {
 		ListenAddr: *listen,
 		LobbyAddr:  *lobby,
 		Auth:       auth,
+		IAM:        iamCfg,
 		Registry:   reg,
 		Logger:     log,
 	})
@@ -88,4 +121,12 @@ func main() {
 func envInt(key string) int {
 	n, _ := strconv.Atoi(os.Getenv(key))
 	return n
+}
+
+// envOr returns the environment variable, or def when it is unset or empty.
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }

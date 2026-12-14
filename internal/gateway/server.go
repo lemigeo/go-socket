@@ -10,7 +10,7 @@
 // the client to move; the client then sends ENTER_GAME_REQ, and the gateway
 // finds the game server in Redis (the player's location there was set by the
 // lobby), attaches the session to it and from then on sends the room messages
-// (1100-1199) there. The game server decides whether the player may enter. A
+// (1100-1999) there. The game server decides whether the player may enter. A
 // client that leaves, or is turned away, is back in the lobby.
 // A successful login also performs the key exchange: from the packet after
 // LOGIN_RES on, everything between client and gateway is encrypted (package
@@ -39,7 +39,11 @@ import (
 type Config struct {
 	ListenAddr string // public address for clients
 	LobbyAddr  string // lobby server address
-	Auth       Authenticator
+	// Auth verifies LoginReq.token. Not needed when IAM is set.
+	Auth Authenticator
+	// IAM, when set, replaces Auth: players log in with their IAM access
+	// token, and entering a game is charged to their plan. See type IAM.
+	IAM *IAM
 	// Registry is where the gateway finds the game server of a player (and
 	// that server's address). Defaults to a private in-memory registry, in
 	// which no game server is ever found.
@@ -135,6 +139,8 @@ func New(cfg Config) *Server {
 	s.routes.Use(requireLogin)
 	s.routes.Handle(pb.MsgLoginReq, router.Typed(s.handleLogin))
 	s.routes.Handle(pb.MsgHeartbeatReq, router.Typed(s.handleHeartbeat))
+	s.routes.Handle(pb.MsgTokenUpdateReq, router.Typed(s.handleTokenUpdate))
+	s.routes.Handle(pb.MsgUserInfoReq, router.NoPayload(s.handleUserInfo))
 	s.routes.Fallback(s.forward)
 	return s
 }
@@ -153,9 +159,17 @@ func (s *Server) handleLogin(c *client, req *pb.LoginReq) error {
 	if c.loggedIn {
 		return failFatal(pb.ErrAlreadyLoggedIn, "already logged in")
 	}
-	playerID, err := s.cfg.Auth.Authenticate(req.Token)
-	if err != nil {
-		return failFatal(pb.ErrUnauthorized, "authentication failed")
+	var playerID string
+	if s.cfg.IAM != nil {
+		var err error
+		if playerID, err = s.iamLogin(c, req); err != nil {
+			return err
+		}
+	} else {
+		var err error
+		if playerID, err = s.cfg.Auth.Authenticate(req.Token); err != nil {
+			return failFatal(pb.ErrUnauthorized, "authentication failed")
+		}
 	}
 
 	// Key exchange. The token has been accepted, so now the connection gets
@@ -209,6 +223,13 @@ func (s *Server) forward(c *client, m router.Msg) error {
 		}
 		return nil
 	}
+	switch m.ID {
+	case pb.MsgCreateRoomReq, pb.MsgJoinRoomReq, pb.MsgStartGameReq:
+		// Everything that leads into a game asks IAM first (see requireQuota).
+		if err := s.requireQuota(c); err != nil {
+			return err
+		}
+	}
 	// Lobby messages, and room messages from a client that is not in a game
 	// (the lobby answers those with NOT_IN_ROOM).
 	if !s.lobby.send(link.Frame{Kind: link.KindData, Session: c.id, MsgID: m.ID, Payload: m.Payload}) {
@@ -256,14 +277,35 @@ func (s *Server) enterGame(c *client) error {
 		_ = s.cfg.Registry.ReturnToLobby(ctx, c.playerID)
 		return fail(pb.ErrServerUnavailable, "game server unavailable")
 	}
+	// Entering the game server is what uses the service, so the plan's quota
+	// is charged here (not at login), unless this is the room the player was
+	// charged for already: a player who lost the connection and comes back to
+	// the same room pays nothing again. When IAM says the plan does not allow
+	// it, the player goes back to the lobby; a token that expired or an IAM
+	// that cannot be reached leaves the player waiting to ask again.
+	var usage int64
+	if loc.Room == "" || loc.Paid != loc.Room {
+		var err error
+		if usage, err = s.charge(c); err != nil {
+			s.refuseEntry(c, err)
+			return err
+		}
+	}
 	if !c.attach(b) {
+		s.refund(c, usage)
 		return nil // the connection ended meanwhile
 	}
 	en := link.Enter{PlayerID: c.playerID}
 	if !b.send(link.Frame{Kind: link.KindEnter, Session: c.id, Payload: en.Marshal()}) {
 		c.detachFrom(b)
 		_ = s.cfg.Registry.ReturnToLobby(ctx, c.playerID)
+		s.refund(c, usage)
 		return fail(pb.ErrServerUnavailable, "game server unavailable")
+	}
+	if usage != 0 && loc.Room != "" {
+		if err := s.cfg.Registry.SetUserPaid(ctx, c.playerID, loc.Room); err != nil {
+			s.log.Warn("cannot record the charge", "player", c.playerID, "room", loc.Room, "err", err)
+		}
 	}
 	return nil
 }

@@ -30,7 +30,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lemigeo/go-socket/internal/game"
+	"github.com/lemigeo/go-socket/internal/gamehost"
 	"github.com/lemigeo/go-socket/internal/pb"
 	"github.com/lemigeo/go-socket/internal/redis"
 	"github.com/lemigeo/go-socket/internal/registry"
@@ -94,7 +94,7 @@ func startIntegration(t *testing.T, capacity int) *itEnv {
 }
 
 // addGame starts a game server with a run-unique name and returns that name.
-func (e *itEnv) addGame(suffix string, mutate func(*game.Config)) string {
+func (e *itEnv) addGame(suffix string, mutate func(*gamehost.Config)) string {
 	name := fmt.Sprintf("it%d-%s", e.run, suffix)
 	e.games = append(e.games, name)
 	stop := e.addGameServer(name, mutate)

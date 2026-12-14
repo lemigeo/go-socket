@@ -44,6 +44,11 @@ type client struct {
 	// then on every packet from the client must be encrypted.
 	loggedIn bool
 	playerID string
+	// IAM login only; owned by the reader goroutine like loggedIn.
+	iamUser  string    // the IAM account ID (UUID)
+	iamToken string    // the newest access token
+	orgID    string    // organization the service is used under; may be empty
+	lastIAM  time.Time // last lookup a client request caused
 	recv     *secure.Cipher
 
 	// mu guards game and gone. game is the game server the session is
@@ -367,14 +372,20 @@ type gwError struct {
 	code  pb.ErrorCode
 	msg   string
 	fatal bool
+	retry uint32 // ERR_QUOTA_EXCEEDED: seconds until the request would be allowed
 }
 
 func (e *gwError) Error() string { return e.code.String() + ": " + e.msg }
 
-func failFatal(code pb.ErrorCode, msg string) error { return &gwError{code, msg, true} }
+func failFatal(code pb.ErrorCode, msg string) error {
+	return &gwError{code: code, msg: msg, fatal: true}
+}
 
 // fail is an error the client is told about; the connection stays open.
-func fail(code pb.ErrorCode, msg string) error { return &gwError{code, msg, false} }
+func fail(code pb.ErrorCode, msg string) error { return &gwError{code: code, msg: msg} }
+
+// failUnknown is the answer to a message this gateway does not handle.
+func failUnknown() error { return router.ErrUnknownMessage }
 
 // reply turns a handler error into an ErrorRes for the client.
 func (c *client) reply(id uint16, err error) {
@@ -383,7 +394,7 @@ func (c *client) reply(id uint16, err error) {
 	var ge *gwError
 	switch {
 	case errors.As(err, &ge):
-		res.Code, res.Message, fatal = ge.code, ge.msg, ge.fatal
+		res.Code, res.Message, fatal, res.RetryAfterSeconds = ge.code, ge.msg, ge.fatal, ge.retry
 	case errors.Is(err, router.ErrBadPayload):
 		res.Code, res.Message = pb.ErrBadMessage, "malformed payload"
 	case errors.Is(err, router.ErrUnknownMessage):

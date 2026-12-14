@@ -1,4 +1,4 @@
-package game
+package gamehost
 
 import (
 	"bufio"
@@ -26,7 +26,7 @@ type harness struct {
 func startGame(t *testing.T, mutate func(*Config)) *harness {
 	t.Helper()
 	reg := registry.NewMemory()
-	cfg := Config{ListenAddr: "127.0.0.1:0", TickRate: 50, MaxRoomPlayers: 4, Name: "g1", AdvertiseIP: "127.0.0.1", Registry: reg}
+	cfg := Config{Game: newFakeGame("fake"), ListenAddr: "127.0.0.1:0", TickRate: 50, MaxRoomPlayers: 4, Name: "g1", AdvertiseIP: "127.0.0.1", Registry: reg}
 	if mutate != nil {
 		mutate(&cfg)
 	}
@@ -89,6 +89,9 @@ func (p *peer) next(d time.Duration) (link.Frame, bool) {
 // create sends a create-room request and returns the status byte.
 func (p *peer) create(req link.CreateRoom) byte {
 	p.t.Helper()
+	if req.Game == "" {
+		req.Game = "fake" // the game the harness runs
+	}
 	p.send(link.Frame{Kind: link.KindCreateRoom, Session: 1, Payload: req.Marshal()})
 	f, ok := p.next(2 * time.Second)
 	if !ok || f.Kind != link.KindCreateRoomRes || len(f.Payload) != 1 {

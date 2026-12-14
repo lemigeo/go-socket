@@ -1,4 +1,4 @@
-package game
+package gamehost
 
 import (
 	"log/slog"
@@ -56,8 +56,8 @@ func (s *Session) Kick() {
 	s.key.link.Send(link.Frame{Kind: link.KindDisconnect, Session: s.key.id})
 }
 
-// sanitize trims s, drops control characters and truncates it to max runes.
-func sanitize(s string, max int) string {
+// Sanitize trims s, drops control characters and truncates it to max runes.
+func Sanitize(s string, max int) string {
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1

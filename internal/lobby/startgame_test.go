@@ -35,9 +35,28 @@ func TestPickGameServers(t *testing.T) {
 		}, []string{"ok"}},
 		{"none", nil, nil},
 	} {
-		got := names(pickGameServers(tc.in))
+		got := names(pickGameServers(tc.in, ""))
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A lobby only asks the game servers that run its game; without a game it
+// asks any.
+func TestPickGameServersOnlyForTheLobbysGame(t *testing.T) {
+	srv := func(name, game string, rooms int) registry.ServerInfo {
+		return registry.ServerInfo{Type: registry.TypeGame, Name: name, Game: game, IP: "10.0.0.1", Port: 9000, Rooms: rooms, MaxRooms: 10}
+	}
+	in := []registry.ServerInfo{srv("a", "sandbox", 3), srv("b", "sanctum", 0), srv("c", "sanctum", 2), srv("d", "", 1)}
+	for game, want := range map[string][]string{
+		"sanctum": {"b", "c"},
+		"sandbox": {"a"},
+		"":        {"b", "d", "c", "a"},
+		"other":   nil,
+	} {
+		if got := names(pickGameServers(in, game)); !reflect.DeepEqual(got, want) {
+			t.Errorf("game %q: %v, want %v", game, got, want)
 		}
 	}
 }
@@ -47,7 +66,7 @@ func TestPickGameServersDoesNotChangeItsInput(t *testing.T) {
 		{Name: "b", IP: "x", Port: 1, Rooms: 2, MaxRooms: 9},
 		{Name: "a", IP: "x", Port: 1, Rooms: 1, MaxRooms: 9},
 	}
-	pickGameServers(in)
+	pickGameServers(in, "")
 	if in[0].Name != "b" {
 		t.Fatal("the input slice was reordered")
 	}
