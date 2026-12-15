@@ -19,9 +19,11 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,13 +34,24 @@ import (
 	"github.com/lemigeo/go-socket/internal/registry"
 	"github.com/lemigeo/go-socket/internal/router"
 	"github.com/lemigeo/go-socket/internal/secure"
+	"github.com/lemigeo/go-socket/internal/wsconn"
 )
 
 // Config configures the gateway. Zero values select defaults, except Auth and
 // LobbyAddr which are required.
 type Config struct {
 	ListenAddr string // public address for clients
-	LobbyAddr  string // lobby server address
+	// WSAddr, when set, also accepts browsers: a WebSocket listener whose
+	// connections carry the same packets as TCP (see package wsconn). The
+	// handshake is at path /ws. Empty: TCP only.
+	WSAddr string
+	// WSOrigins lists the Origin values browsers may connect from ("*" allows
+	// any). Empty: only pages served from the gateway's own host.
+	WSOrigins []string
+	// WSCertFile and WSKeyFile make the WebSocket listener speak TLS (wss).
+	// Leave them empty behind a load balancer that terminates TLS.
+	WSCertFile, WSKeyFile string
+	LobbyAddr             string // lobby server address
 	// Auth verifies LoginReq.token. Not needed when IAM is set.
 	Auth Authenticator
 	// IAM, when set, replaces Auth: players log in with their IAM access
@@ -99,12 +112,18 @@ func (c *Config) setDefaults() {
 
 // Server is the gateway.
 type Server struct {
-	cfg    Config
-	log    *slog.Logger
-	ln     net.Listener
-	lobby  *backend
-	routes *router.Router[*client]
-	ctx    context.Context // set by Serve; the game links stop with it
+	cfg  Config
+	log  *slog.Logger
+	ln   net.Listener
+	wsln net.Listener
+
+	// stopMu guards stopping. Connections also arrive on the WebSocket
+	// listener's goroutines, so accept must not add to wg once Serve waits.
+	stopMu   sync.Mutex
+	stopping bool
+	lobby    *backend
+	routes   *router.Router[*client]
+	ctx      context.Context // set by Serve; the game links stop with it
 
 	nextID atomic.Uint64
 
@@ -322,6 +341,55 @@ func (s *Server) Listen() error {
 
 func (s *Server) Addr() net.Addr { return s.ln.Addr() }
 
+// ListenWS binds the WebSocket listener when Config.WSAddr is set.
+func (s *Server) ListenWS() error {
+	if s.cfg.WSAddr == "" {
+		return nil
+	}
+	ln, err := net.Listen("tcp", s.cfg.WSAddr)
+	if err != nil {
+		return err
+	}
+	s.wsln = ln
+	return nil
+}
+
+// WSAddr returns the address of the WebSocket listener, or nil.
+func (s *Server) WSAddr() net.Addr {
+	if s.wsln == nil {
+		return nil
+	}
+	return s.wsln.Addr()
+}
+
+// serveWS runs the WebSocket listener until ctx is cancelled.
+func (s *Server) serveWS(ctx context.Context) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := wsconn.Upgrade(w, r, s.cfg.WSOrigins)
+		if err != nil {
+			s.log.Debug("websocket upgrade refused", "remote", r.RemoteAddr, "err", err)
+			return
+		}
+		s.accept(conn)
+	})
+	hs := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ErrorLog: slog.NewLogLogger(s.log.Handler(), slog.LevelDebug)}
+	go func() {
+		<-ctx.Done()
+		hs.Close() // hijacked connections are not tracked; closeAllClients ends them
+	}()
+	s.log.Info("gateway websocket listening", "addr", s.wsln.Addr().String(), "tls", s.cfg.WSCertFile != "")
+	var err error
+	if s.cfg.WSCertFile != "" {
+		err = hs.ServeTLS(s.wsln, s.cfg.WSCertFile, s.cfg.WSKeyFile)
+	} else {
+		err = hs.Serve(s.wsln)
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
+		s.log.Error("websocket listener stopped", "err", err)
+	}
+}
+
 // BackendUp reports whether the link to the lobby server is established.
 func (s *Server) BackendUp() bool { return s.lobby.up() }
 
@@ -337,6 +405,9 @@ func (s *Server) GameUp(name string) bool {
 func (s *Server) Serve(ctx context.Context) error {
 	s.ctx = ctx
 	go s.lobby.run(ctx)
+	if s.wsln != nil {
+		go s.serveWS(ctx)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -348,6 +419,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
+				s.stopMu.Lock()
+				s.stopping = true
+				s.stopMu.Unlock()
 				s.closeAllClients()
 				s.wg.Wait() // every connection is bounded by closeGrace
 				return nil
@@ -368,6 +442,15 @@ func (s *Server) accept(conn net.Conn) {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
+	s.stopMu.Lock()
+	if s.stopping {
+		s.stopMu.Unlock()
+		conn.Close()
+		return
+	}
+	// wg.Add happens under stopMu, before Serve can start waiting.
+	s.wg.Add(1)
+	s.stopMu.Unlock()
 	switch {
 	case !s.lobby.up():
 		s.reject(conn, pb.ErrServerUnavailable, "lobby server unavailable")
@@ -379,7 +462,6 @@ func (s *Server) accept(conn net.Conn) {
 
 	c := newClient(s, conn, s.nextID.Add(1))
 	s.register(c)
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		s.log.Debug("client connected", "session", c.id, "remote", conn.RemoteAddr().String())
@@ -389,8 +471,8 @@ func (s *Server) accept(conn net.Conn) {
 }
 
 // reject tells a connection why it is not accepted, best effort, and closes it.
+// The caller has done wg.Add(1) for it.
 func (s *Server) reject(conn net.Conn, code pb.ErrorCode, msg string) {
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer conn.Close()

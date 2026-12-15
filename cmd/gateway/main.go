@@ -24,6 +24,10 @@ import (
 func main() {
 	var (
 		listen   = flag.String("listen", ":7000", "public address for TCP clients")
+		wsAddr   = flag.String("ws-listen", os.Getenv("GATEWAY_WS_LISTEN"), "address for browsers (WebSocket, path /ws), e.g. :7001 (default: $GATEWAY_WS_LISTEN). Empty: TCP only")
+		wsOrigin = flag.String("ws-origins", os.Getenv("GATEWAY_WS_ORIGINS"), "comma-separated page origins allowed to connect, e.g. https://game.example.com; * allows any (default: $GATEWAY_WS_ORIGINS). Empty: only pages from the gateway's own host")
+		wsCert   = flag.String("ws-cert", os.Getenv("GATEWAY_WS_CERT"), "TLS certificate file for the WebSocket listener (wss); leave empty behind a TLS-terminating load balancer")
+		wsKey    = flag.String("ws-key", os.Getenv("GATEWAY_WS_KEY"), "TLS key file for the WebSocket listener")
 		lobby    = flag.String("lobby", "127.0.0.1:9100", "lobby server address")
 		redisAdr = flag.String("redis", os.Getenv("REDIS_ADDR"), "Redis address host:port (default: $REDIS_ADDR); the gateway finds game servers there. Empty: no game server can be found")
 		redisPw  = flag.String("redis-password", os.Getenv("REDIS_PASSWORD"), "Redis password (default: $REDIS_PASSWORD)")
@@ -99,6 +103,10 @@ func main() {
 
 	srv := gateway.New(gateway.Config{
 		ListenAddr: *listen,
+		WSAddr:     *wsAddr,
+		WSOrigins:  splitList(*wsOrigin),
+		WSCertFile: *wsCert,
+		WSKeyFile:  *wsKey,
 		LobbyAddr:  *lobby,
 		Auth:       auth,
 		IAM:        iamCfg,
@@ -108,6 +116,14 @@ func main() {
 	if err := srv.Listen(); err != nil {
 		log.Error("listen failed", "err", err)
 		os.Exit(1)
+	}
+
+	if err := srv.ListenWS(); err != nil {
+		log.Error("websocket listen failed", "err", err)
+		os.Exit(1)
+	}
+	if *wsAddr != "" && *wsOrigin == "*" {
+		log.Warn("websocket origins: * lets pages from any site connect")
 	}
 
 	if err := srv.Serve(ctx); err != nil {
@@ -129,4 +145,15 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// splitList splits a comma-separated list, dropping blanks.
+func splitList(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

@@ -35,6 +35,7 @@ import (
 	"github.com/lemigeo/go-socket/internal/packet"
 	"github.com/lemigeo/go-socket/internal/pb"
 	"github.com/lemigeo/go-socket/internal/secure"
+	"github.com/lemigeo/go-socket/internal/wsconn"
 
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -46,11 +47,20 @@ func main() {
 		secret = flag.String("secret", "", "sign a login token with this secret (for gateways without -dev)")
 		iamTok = flag.String("iam-token", "", "IAM access token to log in with (for gateways with -iam-url); -org picks the organization")
 		org    = flag.String("org", "", "organization ID for the IAM login (only for accounts in several)")
+		ws     = flag.Bool("ws", false, "connect over WebSocket (path /ws) the way a browser does; -addr is then the gateway's -ws-listen address")
 		quiet  = flag.Bool("quiet", false, "hide periodic state and heartbeat messages")
 	)
 	flag.Parse()
 
-	conn, err := net.DialTimeout("tcp", *addr, 5*time.Second)
+	var (
+		conn net.Conn
+		err  error
+	)
+	if *ws {
+		conn, err = wsconn.Dial(*addr, "/ws", "")
+	} else {
+		conn, err = net.DialTimeout("tcp", *addr, 5*time.Second)
+	}
 	if err != nil {
 		fatal(err)
 	}

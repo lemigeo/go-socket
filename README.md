@@ -41,13 +41,13 @@ internal/
   lobby/           로비 서버: 세션 대기, 방 목록/생성/참가/퇴장, 대기방 업데이트, 게임 시작, 방 상태를 store에 비동기 저장
   gamehost/        모든 게임 서버의 공통부: 링크 수신, 방 생성 요청, 참석자 예약·입장 검증, 방 goroutine, Redis 등록. 게임은 Game/RoomLogic 인터페이스로 꽂음
 games/             게임별 로직 (한 게임 = 패키지 하나)
-  sandbox/         첫 게임이자 참고용: 필드 위를 이동하고 채팅
-  sanctum/         두 번째 게임: N x N 칸 위의 턴제 대전 (규칙과 구성은 doc.go, 저장소는 메모리/MySQL)
+  sandbox/         첫 게임이자 참고용 (README.md)
+  sanctum/         N x N 칸 위의 턴제 대전 (README.md)
   games.go         서버가 실행할 수 있는 게임 목록 (-game 으로 선택)
   store/           room 저장소(MySQL / 메모리), DB 작업 Worker
   e2e/             게이트웨이 + 로비 서버 + 게임 서버를 프로세스 내에서 띄우는 테스트 (integration 태그: 실제 Redis·MySQL)
 db/schema.sql      room 테이블 생성 스크립트
-db/sanctum.sql     sanctum 테이블(캐릭터, 맵, 게임 로그) 생성 스크립트
+db/sanctum.sql     sanctum 테이블 생성 스크립트 (games/sanctum/README.md)
 ```
 
 ## 사전 준비 (macOS)
@@ -106,23 +106,14 @@ type RoomLogic interface {
 
 여러 게임을 운영할 때는 게임마다 로비(와 방 테이블)를 따로 둡니다. 방 테이블에 게임 종류 컬럼이 없기 때문입니다.
 
-## sanctum 게임
+## 게임
 
-N x N 칸(2명 5x5 ~ 6명 9x9)에서 2~6명이 턴제로 싸우는 게임입니다. 게임 규칙과 구성은 `games/sanctum/doc.go`에 있습니다.
+| 게임 | 설명 | 문서 |
+|---|---|---|
+| sandbox | 필드 위를 이동하고 채팅하는 참고용 게임 | [games/sandbox/README.md](games/sandbox/README.md) |
+| sanctum | N x N 칸 위에서 2~6명이 턴제로 싸우는 게임 | [games/sanctum/README.md](games/sanctum/README.md) |
 
-| 단계 | 내용 |
-|---|---|
-| 대기 | 방이 만들어지면 최대 30초(`-sanctum-wait`) 기다립니다. 방장(로비에서 게임을 시작한 사람)이 `SANCTUM_START_REQ`를 보내면 바로 시작하고, 보내지 않으면 시간이 끝날 때 시작합니다. 캐릭터가 2명 미만이면 방을 종료하고 로비로 보냅니다. |
-| 시작 | 맵을 만들고 맵 내용의 해시로 DB에서 같은 맵을 찾습니다. 없을 때만 저장하고, 있으면 그 맵의 ID를 씁니다. 같은 맵은 한 번만 저장됩니다. |
-| 배치 | 캐릭터마다 산이 아니고 비어 있는 칸을 시작 칸으로 고릅니다(`SANCTUM_PLACE_REQ`, 20초). 고르지 않으면 서버가 정합니다. |
-| 진행 | 입장 순서대로 한 명씩 10초(`-sanctum-turn`) 안에 한 칸 이동(제자리 가능)하고 스킬을 하나 반드시 씁니다(`SANCTUM_ACT_REQ`). 시간이 지나면 그 턴은 넘어갑니다. 스킬 범위 안에 다른 캐릭터가 있으면 체력이 줄고, 크리티컬(운 확률)이면 1.5배 또는 2배입니다. 범위 안의 성소는 켜지고, 켜진 성소 목록이 모두에게 전달됩니다. 캐릭터의 위치는 본인에게만 알려 줍니다. 체력이 0이 된 캐릭터는 턴에서 빠지고, `SANCTUM_LEAVE_REQ`로 로비로 갈 수 있습니다. |
-| 종료 | 3분(`-sanctum-time`)이 지나거나 한 명만 남으면 끝납니다. 살아 있는 캐릭터에게 게임 머니 100(`-sanctum-reward`)을 주고(체력이 가장 많은 캐릭터가 승자), 결과(`SANCTUM_END_NOTI`)를 보낸 뒤 모두를 로비로 보내고 방을 닫습니다. |
-
-스킬은 세 가지입니다: 주변 8칸 기본 공격(피해 10, 2턴마다), 대각선 끝까지(15, 4턴마다), 지정한 한 칸 강타(30, 5턴마다). 쿨다운은 그 캐릭터 자신의 턴 기준입니다.
-
-저장되는 것(`db/sanctum.sql`): 캐릭터(유저당 하나: 닉네임, 체력, 운(1/1000 단위 크리티컬 확률), 게임 머니, 생성일, 수정일), 맵, 게임 한 판(어느 방, 어느 맵, 시작·종료 시각, 종료 사유), 참가자(어떤 유저가 어떤 캐릭터로 참가했고 결과가 어땠는지), 행동 로그(턴마다 이동 전후 칸, 쓴 스킬과 대상 칸, 맞은 캐릭터와 피해·크리티컬·남은 체력, 새로 켜진 성소). 게임 로그와 보상은 게임이 끝날 때 한 트랜잭션으로 기록됩니다. DB 작업은 방 밖의 worker가 처리하므로 DB가 느려도 게임 진행은 막히지 않습니다.
-
-게임이 끝나면 클라이언트는 `MOVE_TO_LOBBY_NOTI`와 `ROOM_CLOSED_NOTI`를 받고, 그 시점부터 로비에서 방을 새로 만들거나 참가할 수 있습니다. 게임 도중 `LEAVE_ROOM_REQ`를 보내면 그 캐릭터는 게임에서 빠진 것으로 처리됩니다(접속 종료와 같습니다).
+게임별 규칙, 메시지, 저장 데이터, 실행 옵션은 각 게임 폴더의 README에 있습니다. 서버를 띄울 때는 `-game <이름>`으로 게임을 고릅니다(아래 "실행").
 
 ## 로비 서버와 MySQL
 
@@ -241,14 +232,9 @@ go run ./cmd/testclient -addr 127.0.0.1:7000 -player alice                      
 go run ./cmd/testclient -addr 127.0.0.1:7000 -player bob                                      # 터미널 5
 ```
 
-sanctum을 실행하려면 게임 서버와 로비를 모두 그 게임으로 띄우고, 로비의 방 정원을 6 이하로 둡니다. 두 서버가 같은 DB(`-dsn`)를 보고, 게임 서버는 게임이 끝난 방을 방 테이블에서 닫고 캐릭터·맵·로그를 같은 DB에 씁니다.
+서버 설정은 실행 인자 또는 환경변수로 줍니다. 쓸 수 있는 환경변수는 `.env.example`에 모아 두었습니다(`cp .env.example .env`로 복사해 필요한 줄의 주석을 풉니다. `.env`는 git에 올리지 않습니다). 모두 선택이며 비우면 메모리 저장소로 동작합니다.
 
-```bash
-go run ./cmd/lobbyserver -game sanctum -max-room-players 6 -dsn 'user:pass@tcp(127.0.0.1:4406)/go_socket'
-go run ./cmd/gameserver -game sanctum -dsn 'user:pass@tcp(127.0.0.1:4406)/go_socket' -sanctum-time 3m -sanctum-turn 10s
-```
-
-게임 서버 옵션(sanctum): `-dsn`(환경 변수 `GAME_DSN`, 비우면 메모리), `-sanctum-wait`(대기 30s), `-sanctum-place`(배치 20s), `-sanctum-turn`(턴 10s), `-sanctum-time`(게임 시간 3m), `-sanctum-reward`(보상 100). `-dsn`이 없으면 캐릭터·맵·로그를 프로세스 안에만 두고 방 테이블도 닫지 않습니다(개발용).
+게임을 sandbox 말고 다른 것으로 실행하려면 게임 서버와 로비를 모두 같은 게임으로 띄웁니다(`-game <이름>`). 게임별 옵션과 실행 예는 그 게임 폴더의 README를 보세요(예: [sanctum](games/sanctum/README.md)).
 
 게임 서버는 Redis로 찾기 때문에 **세 프로세스 모두 같은 Redis를 가리켜야** 합니다(`REDIS_ADDR` 또는 `-redis`). 게임 서버를 여러 대 띄울 때는 `GAME_SERVER_NAME`을 서버마다 다르게 주세요.
 
@@ -316,6 +302,18 @@ func (r *Room) onMove(s *Session, req *pb.MoveReq) error { ... }
 - 같은 ID를 두 번 등록하거나 `Handle` 뒤에 `Use`를 호출하면 시작 시점에 panic으로 바로 드러납니다.
 - 등록은 서버 시작 시 끝내고 이후에는 읽기 전용이라 `Dispatch`에 락이 없습니다.
 
+## 브라우저 연결 (WebSocket)
+
+브라우저는 TCP 소켓을 열 수 없으므로 게이트웨이가 WebSocket으로도 연결을 받습니다. `-ws-listen :7001`(또는 `GATEWAY_WS_LISTEN`)을 주면 TCP(`-listen`)와 함께 WebSocket 수신부가 열리고, 핸드셰이크 경로는 `/ws`입니다. 연결된 뒤에는 TCP와 같은 패킷(길이 u32 + msg_id u16 + protobuf, 로그인 뒤에는 AES-GCM 암호화)을 그대로 주고받으므로 로그인, 키 교환, IAM 토큰 갱신, 로비, 게임 입장 흐름이 TCP 클라이언트와 같습니다.
+
+- **프레이밍**: 바이너리 메시지만 씁니다(텍스트 메시지는 연결을 끊습니다). 서버에서 클라이언트로 가는 메시지는 패킷 경계와 맞지 않을 수 있습니다. 한 메시지에 패킷 여러 개가 들어 있거나 한 패킷이 여러 메시지에 나뉘어 올 수 있으므로, 브라우저 클라이언트는 받은 바이트를 이어 붙인 뒤 길이 접두로 패킷을 잘라야 합니다. 클라이언트가 보낼 때는 패킷 하나를 메시지 하나로 보내면 됩니다.
+- **암호화**: 로그인 뒤의 패킷 암호화(X25519 + AES-GCM)는 WebSocket 위에서도 그대로 씁니다. 브라우저에서는 Web Crypto의 X25519를 지원하는 환경이거나 JS 라이브러리가 필요합니다. 운영에서는 이와 별개로 `wss`(TLS)를 쓰세요.
+- **TLS(wss)**: 로드 밸런서가 TLS를 끝내면 게이트웨이는 평문 WebSocket으로 받으면 됩니다. 게이트웨이가 직접 TLS를 끝내려면 `-ws-cert`, `-ws-key`를 줍니다. 페이지가 https이면 브라우저는 `wss`만 허용합니다.
+- **허용 출처**: 브라우저가 보내는 `Origin`을 확인합니다. `-ws-origins https://game.example.com,...`(또는 `GATEWAY_WS_ORIGINS`)에 적은 출처만 허용하고, 비워 두면 게이트웨이와 같은 호스트에서 서비스한 페이지만 허용합니다. `*`는 모든 출처를 허용하므로 개발에서만 쓰세요. `Origin`이 없는 요청(브라우저가 아닌 클라이언트)은 통과하며, 인증은 로그인 패킷의 토큰이 맡습니다.
+- **연결 수·시간 제한**: TCP와 같은 `MaxClients`, 로그인 제한 시간, 유휴 시간, 요청 속도 제한이 적용됩니다.
+- 테스트 클라이언트는 `-ws`를 주면 WebSocket으로 접속합니다: `go run ./cmd/testclient -ws -addr 127.0.0.1:7001 -player alice`.
+- 브라우저가 IAM(로그인, 토큰 갱신)에 직접 요청하는 경우에는 IAM 쪽 CORS 허용이 필요합니다(IAM README의 `iam.cors.allowed-origins`).
+
 ## IAM 연동
 
 게임은 IAM(kotlin-iam)의 서비스 하나(`GAME`)입니다. 게이트웨이를 `-iam-url`로 띄우면 클라이언트는 IAM에 로그인해 받은 access token으로 게임에 로그인합니다.
@@ -348,6 +346,7 @@ func (r *Room) onMove(s *Session, req *pb.MoveReq) error { ... }
 게이트웨이는 인증 설정이 없으면 시작하지 않습니다. 클라이언트는 연결 후 **첫 메시지로 `LoginReq`**를 보내야 하고(기본 10초 이내), 그 전의 다른 메시지는 `NOT_LOGGED_IN`으로 연결이 종료됩니다.
 
 - `-dev`: `LoginReq.token`을 플레이어 ID로 그대로 신뢰합니다. **로컬 개발 전용**입니다.
+- `-ws-listen <주소>`, `-ws-origins <출처,...>`, `-ws-cert`, `-ws-key`: 브라우저용 WebSocket 수신부입니다. 위의 "브라우저 연결" 참고.
 - `-secret <값>` (또는 `GATEWAY_SECRET`): HMAC-SHA256 서명 토큰을 검증합니다. 형식은 `<playerID>.<만료unix>.<hex 서명>`이고 로그인 서버에서 `gateway.HMACAuth.Issue`로 발급합니다. 테스트 클라이언트는 `-secret`을 주면 토큰을 직접 서명해 보냅니다.
 - `-iam-url <주소>` (또는 `IAM_URL`): **IAM 로그인**입니다. 아래 "IAM 연동" 참고.
 - 다른 방식은 `gateway.Authenticator` 인터페이스(`Authenticate(token string) (playerID, error)`)만 구현하면 됩니다.
@@ -447,16 +446,6 @@ protoc -I proto --go_out=internal/pb --go_opt=paths=source_relative proto/game.p
 
 다른 언어 클라이언트(Unity/C#, 웹 등)는 같은 `.proto`로 코드를 생성해 쓰면 됩니다.
 
-## 다음 단계
-
-- 간단한 로직 구현
-- 로비 서버가 비정상 종료될 때 남는 참가자 수를 정리하는 방법(인스턴스 하트비트/TTL)
-- 상태관리: 유저의 상태가 변하면 해당 내용을 캐시에 저장 (TTL 정책)
-- 재접속이 확인되는 경우(세션이 있는 유저의 재접속)시 상태 복구. 복구 위치는 규칙에 따라 변동
-- 방 목록 외의 영속 저장(유저 데이터 등), 메트릭(Prometheus), 매치메이킹은 아직 없습니다. 게임 루프 안에서 DB를 직접 호출하지 않고 별도 goroutine/큐로 비동기 저장
-- Room에 대한 기준을 정리하고 적당한 규모의 참여자가 들어올 수 있도록 구성
-- 패킷에 시퀀스/ACK가 없어서 신뢰성은 TCP에 의존합니다. 위치 데이터는 UDP를 통해 처리
-
 ## 테스트
 
 ```bash
@@ -487,9 +476,7 @@ GOSOCKET_TEST_DSN='user:pass@tcp(127.0.0.1:4406)/go_socket' \
 | `GOSOCKET_TEST_REDIS_PASSWORD` | Redis 비밀번호(선택) |
 | `GOSOCKET_TEST_DSN` | MySQL DSN (`mysql` 태그일 때 필수, 없으면 skip) |
 
-sanctum의 MySQL 저장소는 `db/sanctum.sql`을 적용한 DB에서 `GOSOCKET_TEST_DSN='...' go test -tags mysql ./games/sanctum`으로 확인합니다(캐릭터 생성·맵 중복·게임 기록과 보상). `internal/store`의 MySQL 테스트도 같은 방식입니다.
-
-`internal/e2e`에는 sanctum 한 판을 로비에서 시작해 게이트웨이·게임 서버를 거쳐 로비로 돌아오기까지 전체 경로로 확인하는 테스트도 있습니다.
+게임별 테스트(규칙 단위 테스트, MySQL 저장소 테스트)는 각 게임 폴더의 README를 보세요. `internal/store`의 MySQL 테스트는 `db/schema.sql`을 적용한 DB에서 `GOSOCKET_TEST_DSN='...' go test -tags mysql ./internal/store`로 확인합니다. `internal/e2e`에는 게임 한 판을 로비에서 시작해 게이트웨이·게임 서버를 거쳐 로비로 돌아오기까지 전체 경로로 확인하는 테스트도 있습니다.
 
 `mysql` 태그 없이 실행하면 방 테이블만 메모리 구현입니다. 서버 이름과 플레이어 ID는 실행마다 고유하게 만들고, 끝나면 자기가 만든 Redis 키(유저 위치, 방 멤버, inbox, 게임 서버 등록)를 지웁니다. 방 행은 MySQL에 비활성(status 0)으로 남습니다. 로비가 다른 게임 서버를 고르지 않도록 해당 Redis DB에 게임 서버가 이미 등록되어 있으면 테스트를 건너뜁니다. 실행 중인 개발 서버가 쓰는 DB와 다른 번호를 쓰세요.
 

@@ -36,6 +36,7 @@ type stack struct {
 	t         *testing.T
 	ctx       context.Context
 	gwAddr    string
+	gwWSAddr  string             // the last gateway's WebSocket address
 	stopGame  context.CancelFunc // stops only the first game server
 	stopLobby context.CancelFunc // stops only the first lobby server
 	rooms     *store.Memory      // what the lobbies persisted (stands in for MySQL)
@@ -149,6 +150,7 @@ func (s *stack) addLobby(name string) string {
 func (s *stack) startGateway(lobbyAddr string, cfg gateway.Config) string {
 	s.t.Helper()
 	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.WSAddr = "127.0.0.1:0"
 	cfg.LobbyAddr = lobbyAddr
 	cfg.Registry = s.registry()
 	cfg.Logger = quiet
@@ -159,6 +161,10 @@ func (s *stack) startGateway(lobbyAddr string, cfg gateway.Config) string {
 	if err := gw.Listen(); err != nil {
 		s.t.Fatal(err)
 	}
+	if err := gw.ListenWS(); err != nil {
+		s.t.Fatal(err)
+	}
+	s.gwWSAddr = gw.WSAddr().String()
 	go gw.Serve(s.ctx)
 	deadline := time.Now().Add(3 * time.Second)
 	for !gw.BackendUp() {
@@ -195,6 +201,11 @@ func dialAddr(t *testing.T, addr string) *testClient {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
+	return newTestClient(t, conn)
+}
+
+func newTestClient(t *testing.T, conn net.Conn) *testClient {
+	t.Helper()
 	c := &testClient{t: t, conn: conn, msgs: make(chan inMsg, 1024), err: make(chan error, 1)}
 	t.Cleanup(func() { conn.Close() })
 	go c.readLoop()
