@@ -43,7 +43,10 @@ const (
 	// gateway -> game mean the client left its room (the lobby answers with
 	// LEFT_RES). Game -> gateway means the game server refused or ended the
 	// session: the gateway stops routing room messages to it and the client
-	// stays in the lobby.
+	// stays in the lobby. A game -> gateway frame whose payload is the single
+	// byte LeaveUnserved says the player got nothing for the game they entered
+	// (turned away, or the game ended before it began): the gateway gives back
+	// what the player was charged. An empty payload is a normal leave.
 	KindLeave Kind = 5
 	// KindCreateRoom (lobby -> game): create a room for a started game and
 	// reserve it for the listed attendees. Session is a request ID chosen by
@@ -230,3 +233,7 @@ func (l *Link) writeLoop() {
 		}
 	}
 }
+
+// LeaveUnserved is the payload of a KindLeave frame from a game server for a
+// player that was not served (see KindLeave).
+const LeaveUnserved byte = 1

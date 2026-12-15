@@ -17,7 +17,7 @@ Go로 만든 소켓 게임 서버의 기본 골격입니다. 클라이언트 접
 - 게이트웨이는 로비 서버 주소(`-lobby`)만 고정으로 알고, 게임 서버는 클라이언트가 `ENTER_GAME_REQ`를 보낼 때 Redis의 유저 위치(`user:<id>`)와 서버 목록에서 찾아 연결합니다. 그래서 게이트웨이도 Redis에 접속합니다(`-redis`).
 - 로비 서버는 게임 서버에 방 생성을 직접 요청하고(`KindCreateRoom`), 다른 로비 서버에 붙은 참가자에게는 Redis inbox로 알림을 전달합니다.
 
-로그인한 클라이언트는 먼저 **로비 서버**에서 대기합니다(`WELCOME_RES`는 로비가 보냅니다). 방을 만들거나 참가하면 **대기방**에 자리가 잡히고(`JOINED_RES`), 방을 만든 사람이 `START_GAME_REQ`를 보내면 로비가 게임 서버를 골라 방을 만들게 하고 참가자를 그리로 보냅니다. 게임 방에 들어가면 게이트웨이가 그 세션을 **게임 서버**에 붙이고 이후 방 메시지(1100–1199)를 게임 서버로 보냅니다. `LEAVE_ROOM_REQ`나 접속 종료로 나가면 다시 로비로 돌아옵니다. 자세한 순서는 아래 "게임 시작" 절에 있습니다.
+로그인한 클라이언트는 먼저 **로비 서버**에서 대기합니다(`WELCOME_RES`는 로비가 보냅니다). 방을 만들거나 참가하면 **대기방**에 자리가 잡히고(`JOINED_RES`), 방을 만든 사람이 `START_GAME_REQ`를 보내면 로비가 게임 서버를 골라 방을 만들게 하고 참가자를 그리로 보냅니다. 게임 방에 들어가면 게이트웨이가 그 세션을 **게임 서버**에 붙이고 이후 방 메시지(1100–1999)를 게임 서버로 보냅니다. `LEAVE_ROOM_REQ`나 접속 종료로 나가면 다시 로비로 돌아옵니다. 자세한 순서는 아래 "게임 시작" 절에 있습니다.
 
 ## 구조
 
@@ -36,12 +36,18 @@ internal/
   link/            게이트웨이 ↔ 로비·게임 서버 프레임, 비동기 전송 큐, 로비 → 게임 서버 방 생성 요청
   registry/        Redis 기반 공유 상태: 유저 위치, 게임 서버 등록·방 수, 방 멤버, 로비 inbox (메모리 구현 포함)
   redis/           표준 라이브러리만 쓰는 RESP Redis 클라이언트 (redistest: 테스트용 가짜 서버)
-  gateway/         TCP 세션, 인증(Authenticator), 게이트웨이 라우터, 로비 링크 재연결, Redis로 찾는 게임 서버 링크
+  iam/             IAM(kotlin-iam) HTTP 클라이언트 (내 정보, 서비스 접근 확인, 사용 시간 차감·환급)
+  gateway/         TCP 세션, 인증(Authenticator, IAM 로그인), 게이트웨이 라우터, 로비 링크 재연결, Redis로 찾는 게임 서버 링크
   lobby/           로비 서버: 세션 대기, 방 목록/생성/참가/퇴장, 대기방 업데이트, 게임 시작, 방 상태를 store에 비동기 저장
-  game/            게임 서버: Hub(세션·방 관리), Room(게임 인스턴스)
+  gamehost/        모든 게임 서버의 공통부: 링크 수신, 방 생성 요청, 참석자 예약·입장 검증, 방 goroutine, Redis 등록. 게임은 Game/RoomLogic 인터페이스로 꽂음
+games/             게임별 로직 (한 게임 = 패키지 하나)
+  sandbox/         첫 게임이자 참고용 (README.md)
+  sanctum/         N x N 칸 위의 턴제 대전 (README.md)
+  games.go         서버가 실행할 수 있는 게임 목록 (-game 으로 선택)
   store/           room 저장소(MySQL / 메모리), DB 작업 Worker
   e2e/             게이트웨이 + 로비 서버 + 게임 서버를 프로세스 내에서 띄우는 테스트 (integration 태그: 실제 Redis·MySQL)
 db/schema.sql      room 테이블 생성 스크립트
+db/sanctum.sql     sanctum 테이블 생성 스크립트 (games/sanctum/README.md)
 ```
 
 ## 사전 준비 (macOS)
@@ -64,20 +70,67 @@ go mod download
 
 `protoc`과 `protoc-gen-go`는 `proto/game.proto`를 수정할 때만 필요합니다. 서버를 실행하거나 테스트만 한다면 `go mod download`(또는 `go run`/`go test`가 자동으로 받는 것)로 충분합니다.
 
+## 게임 구조와 새 게임 추가
+
+게임 서버는 게임과 무관한 공통부(`internal/gamehost`)와 게임별 로직(`games/<이름>`)으로 나뉩니다.
+
+| 공통부(gamehost)가 하는 일 | 게임이 하는 일 |
+|---|---|
+| 게이트웨이·로비 서버 링크, 방 생성 요청 처리, 참석자 예약과 만료 | 방 안의 규칙과 상태 |
+| 입장 검증(참석자만), 입장 완료 패킷(`ENTER_GAME_RES`) 전송 | 입장 시 초기 상태 (`OnJoin`에서 응답에 필드를 추가할 수 있음) |
+| 방당 goroutine과 inbox, 틱 호출, 방 수 Redis 게시, 등록 | 메시지 처리(`OnMessage`), 틱 처리(`Tick`) |
+| 게임 이름을 Redis 서버 정보에 등록 | 이름(`Game.Name`)과 방 로직 생성(`Game.NewRoom`) |
+| 방 종료(`RoomEnv.End`)와 강퇴(`RoomEnv.Eject`): 클라이언트에 `MOVE_TO_LOBBY_NOTI`, Redis 위치를 로비로, 로비 서버에 방 해제 알림, 방 닫기 | 언제 끝낼지, 누구를 내보낼지 |
+| 방이 닫힐 때 `Config.OnRoomClose` 호출(방 테이블 정리에 사용) | 방 종료 시 정리(선택: `Closer`), 인원 상한(선택: `Capped`) |
+| 다른 goroutine에서 방으로 되돌아오는 길(`RoomEnv.Post`) | DB 같은 느린 작업을 방 밖에서 하고 결과를 `Post`로 받기 |
+
+```go
+type Game interface {
+    Name() string
+    NewRoom(env *gamehost.RoomEnv) gamehost.RoomLogic
+}
+type RoomLogic interface {
+    OnJoin(p *gamehost.Session, res *pb.JoinedRes)
+    OnLeave(p *gamehost.Session)
+    OnMessage(p *gamehost.Session, msgID uint16, payload []byte) error
+    Tick(now time.Time)
+}
+```
+
+새 게임을 만드는 순서:
+
+1. `games/<이름>/` 패키지를 만들고 `Game`과 `RoomLogic`을 구현합니다(`games/sandbox`가 참고용입니다). 메시지 핸들러는 `router`로 등록하면 됩니다.
+2. 메시지 ID는 `internal/pb`에 정해 둔 게임별 대역(100개)을 씁니다.
+3. `games/games.go`의 목록에 한 줄을 추가합니다.
+4. `go run ./cmd/gameserver -game <이름>`으로 실행하고, 그 게임의 로비는 `go run ./cmd/lobbyserver -game <이름>`으로 띄웁니다. 로비는 자기 게임을 실행하는 게임 서버에만 방 생성을 요청합니다(`-game`을 주지 않으면 모든 게임 서버가 대상입니다).
+
+여러 게임을 운영할 때는 게임마다 로비(와 방 테이블)를 따로 둡니다. 방 테이블에 게임 종류 컬럼이 없기 때문입니다.
+
+## 게임
+
+| 게임 | 설명 | 문서 |
+|---|---|---|
+| sandbox | 필드 위를 이동하고 채팅하는 참고용 게임 | [games/sandbox/README.md](games/sandbox/README.md) |
+| sanctum | N x N 칸 위에서 2~6명이 턴제로 싸우는 게임 | [games/sanctum/README.md](games/sanctum/README.md) |
+
+게임별 규칙, 메시지, 저장 데이터, 실행 옵션은 각 게임 폴더의 README에 있습니다. 서버를 띄울 때는 `-game <이름>`으로 게임을 고릅니다(아래 "실행").
+
 ## 로비 서버와 MySQL
 
-로비 서버는 **여러 대**를 띄울 수 있으므로 방 목록의 기준은 MySQL이고, 로비 서버는 방 정보를 메모리에 두지 않습니다. 정합성이 필요한 변경은 전부 **하나의 SQL 문**입니다.
+로비 서버는 **여러 대**를 띄울 수 있으므로 방 목록의 기준은 MySQL이고, 로비 서버는 방 정보를 메모리에 두지 않습니다. 정합성이 필요한 변경은 전부 **한 번의 원자적 동작**입니다.
 
-| 동작 | SQL |
+| 동작 | 내용 |
 |---|---|
-| 방 목록 | `status = 1`인 방 조회(`ORDER BY id LIMIT`, 기본 100개) |
-| 방 생성 | `INSERT`(participants=1, status=1). **방 ID는 `room.id`(AUTO_INCREMENT)** 이고, INSERT가 끝나야 방이 생깁니다. |
-| 방 참가 | `UPDATE ... SET participants = participants + 1 WHERE id = ? AND status = 1 AND participants < 정원` (정원은 마지막 자리를 두 로비가 동시에 차지하지 못하게 이 조건으로 보장). 게임이 시작된 방(status 2)은 `ERR_GAME_STARTED` |
-| 게임 시작 | `UPDATE ... SET status = 2 WHERE id = ? AND uid = ? AND status = 1`. 방장 확인과 상태 확인이 한 문장이라 로비가 여러 대여도 한 번만 성공합니다. 실패하면 `SELECT`로 이유(없는 방 / 방장 아님 / 이미 시작)를 구분합니다. |
-| 시작 취소 | 게임 서버를 못 찾으면 `UPDATE ... SET status = 1 WHERE id = ? AND status = 2` (이미 비활성이 된 방은 그대로) |
-| 퇴장 (대기방) | `UPDATE ... SET participants = participants - 1 WHERE id = ? AND status = 1`, 마지막 사람이면 같은 UPDATE에서 `status = 0` (행은 지우지 않음). 게임 중(status 2)이면 아무것도 바꾸지 않고 `ERR`도 보내지 않습니다(무시). |
-| 방장 퇴장 (대기방) | `UPDATE ... SET status = 0, participants = 0 WHERE id = ? AND status = 1`. 게임 중이면 무시. |
-| 접속 종료 | 대기방이면 위와 같고(방장이면 방 해산), 게임 중인 방이면 `participants - 1`만 합니다. |
+| 방 목록 | 활성(status 1)인 방을 ID 순으로 조회합니다(기본 100개). |
+| 방 생성 | 참가자 1명, 활성 상태로 행을 추가합니다. **방 ID는 `room.id`(AUTO_INCREMENT)** 이고, 추가가 끝나야 방이 생깁니다. |
+| 방 참가 | 활성 상태이고 정원에 여유가 있을 때만 참가자 수를 1 늘립니다. 조건 확인과 증가가 한 번에 일어나서 마지막 자리를 두 로비가 동시에 차지하지 못합니다. 게임이 시작된 방(status 2)은 `ERR_GAME_STARTED`입니다. |
+| 게임 시작 | 활성 상태이고 방을 만든 사람일 때만 status를 2로 바꿉니다. 확인과 변경이 한 번에 일어나서 로비가 여러 대여도 한 번만 성공하고, 실패하면 이유(없는 방 / 방장 아님 / 이미 시작)를 구분해 돌려줍니다. |
+| 시작 취소 | 게임 서버를 못 찾으면 status 2를 다시 1로 되돌립니다(이미 비활성이 된 방은 그대로). |
+| 퇴장 (대기방) | 활성 상태일 때만 참가자 수를 1 줄이고, 마지막 사람이면 같은 동작에서 status를 0으로 바꿉니다(행은 지우지 않음). 게임 중(status 2)이면 아무것도 바꾸지 않고 에러도 보내지 않습니다(무시). |
+| 방장 퇴장 (대기방) | 활성 상태일 때만 status를 0, 참가자 수를 0으로 바꿉니다. 게임 중이면 무시합니다. |
+| 접속 종료 | 대기방이면 위와 같고(방장이면 방 해산), 게임 중인 방이면 참가자 수만 1 줄입니다. |
+
+모든 변경은 조건 확인과 변경이 한 번에 일어나는 원자적 동작이라, 로비 서버가 여러 대여도 같은 규칙이 적용됩니다. 구체적인 쿼리는 `internal/store/mysql.go`에 있습니다.
 
 `status`는 요청하신 0(비활성), 1(활성)에 **2(게임 중)** 를 추가했습니다. 컬럼 타입은 그대로라 스키마 변경은 없습니다. `status`가 2인 방은 방 목록과 참가에서 빠집니다.
 
@@ -94,6 +147,8 @@ go mod download
 ```bash
 mysql -h 127.0.0.1 -P 4406 -u <user> -p < db/schema.sql      # DB go_socket + room 테이블
 ```
+
+테이블 정의는 `db/schema.sql`에 있습니다(컬럼의 의미는 그 파일의 주석 참고). 테이블이 늘어나도 README에는 SQL을 옮겨 적지 않습니다.
 
 MySQL 드라이버(`github.com/go-sql-driver/mysql`)는 처음 한 번 받아야 합니다(`go.mod`/`go.sum`에 추가).
 
@@ -133,7 +188,7 @@ go get github.com/go-sql-driver/mysql
 
 ```bash
 LOBBY_SERVER_NAME=lobby-1 REDIS_ADDR=127.0.0.1:6379 go run ./cmd/lobbyserver
-GAME_SERVER_NAME=game-1 GAME_SERVER_IP=10.0.0.5 REDIS_ADDR=127.0.0.1:6379 go run ./cmd/gameserver
+GAME_SERVER_NAME=game-1 GAME_SERVER_IP=10.0.0.5 REDIS_ADDR=127.0.0.1:6379 go run ./cmd/gameserver -game sandbox
 ```
 
 ## 게임 시작
@@ -163,7 +218,7 @@ GAME_SERVER_NAME=game-1 GAME_SERVER_IP=10.0.0.5 REDIS_ADDR=127.0.0.1:6379 go run
 | 누군가 참가 | 방의 모든 멤버(참가자 본인 포함)에게 `ROOM_UPDATE_NOTI`(RoomInfo, 새 인원 수). 참가자 본인은 `JOINED_RES`를 먼저 받습니다. 방을 만든 직후(혼자)에는 보내지 않습니다. |
 | 멤버가 `LEAVE_ROOM_REQ` 또는 접속 종료 | 나간 사람은 `LEFT_RES`(접속 종료면 없음), 남은 멤버 모두에게 `ROOM_UPDATE_NOTI` |
 | 방장이 `LEAVE_ROOM_REQ` 또는 접속 종료 | DB에서 방을 비활성(status 0)으로 바꾸고, 방장은 `LEFT_RES`, 나머지 멤버는 모두 `ROOM_CLOSED_NOTI`(RoomInfo)를 받고 방에서 나간 상태가 됩니다. Redis 멤버 목록도 비웁니다. |
-| 방 상태가 2(게임 중)일 때 `LEAVE_ROOM_REQ` | 무시합니다(응답·상태 변경 없음). 방장도 같습니다. 상태 확인은 DB의 조건부 UPDATE가 하므로 로비 서버가 여러 대여도 같습니다. |
+| 방 상태가 2(게임 중)일 때 `LEAVE_ROOM_REQ` | 무시합니다(응답·상태 변경 없음). 방장도 같습니다. 상태 확인은 DB의 조건부 갱신이 하므로 로비 서버가 여러 대여도 같습니다. |
 
 `ROOM_UPDATE_NOTI` 본문은 `RoomInfo`라서 인원 수만 있고 멤버 목록은 없습니다.
 
@@ -171,17 +226,21 @@ GAME_SERVER_NAME=game-1 GAME_SERVER_IP=10.0.0.5 REDIS_ADDR=127.0.0.1:6379 go run
 
 ```bash
 go run ./cmd/lobbyserver -listen :9100 -dsn 'user:pass@tcp(127.0.0.1:4406)/go_socket' -debug   # 터미널 1: 로비 서버
-go run ./cmd/gameserver -listen :9000 -debug                                                  # 터미널 2: 게임 서버
+go run ./cmd/gameserver -listen :9000 -debug                                                  # 터미널 2: 게임 서버 (기본 게임: sandbox)
 go run ./cmd/gateway -listen :7000 -lobby 127.0.0.1:9100 -dev -debug                           # 터미널 3: 게이트웨이 (-dev: 개발용 인증)
 go run ./cmd/testclient -addr 127.0.0.1:7000 -player alice                                    # 터미널 4
 go run ./cmd/testclient -addr 127.0.0.1:7000 -player bob                                      # 터미널 5
 ```
 
+서버 설정은 실행 인자 또는 환경변수로 줍니다. 쓸 수 있는 환경변수는 `.env.example`에 모아 두었습니다(`cp .env.example .env`로 복사해 필요한 줄의 주석을 풉니다. `.env`는 git에 올리지 않습니다). 모두 선택이며 비우면 메모리 저장소로 동작합니다.
+
+게임을 sandbox 말고 다른 것으로 실행하려면 게임 서버와 로비를 모두 같은 게임으로 띄웁니다(`-game <이름>`). 게임별 옵션과 실행 예는 그 게임 폴더의 README를 보세요(예: [sanctum](games/sanctum/README.md)).
+
 게임 서버는 Redis로 찾기 때문에 **세 프로세스 모두 같은 Redis를 가리켜야** 합니다(`REDIS_ADDR` 또는 `-redis`). 게임 서버를 여러 대 띄울 때는 `GAME_SERVER_NAME`을 서버마다 다르게 주세요.
 
 로비 서버를 여러 대 띄우려면 같은 `-dsn`으로 포트만 달리 실행하고(게이트웨이마다 `-lobby`로 하나씩 지정), 로비 서버가 죽으면 그 로비에 붙은 게이트웨이는 모든 접속을 끊고 새 접속을 거절합니다. 게임 서버가 죽으면 **그 서버의 게임에 들어가 있던 클라이언트만** 끊기고, 로비에서 대기 중인 클라이언트는 유지됩니다(그 서버가 등록에서 빠지면 게임 시작은 다른 서버로 갑니다. 서버가 없으면 `ERR_NO_GAME_SERVER`).
 
-테스트 클라이언트는 접속 즉시 `LoginReq`를 보내고 15초마다 하트비트를 보냅니다. 명령: `rooms`, `create [이름] [최대인원]`, `join <room_id>`, `start`(방장), `enter`(이동 알림을 받은 뒤), `leave`, `move <dx> <dy>`, `chat <text>`, `hb`, `raw <id> [hex]`, `quit`. 받은 패킷은 `<- JOINED_RES {...}`처럼 메시지 이름과 JSON으로 출력됩니다(`-quiet`: 상태/하트비트 숨김).
+테스트 클라이언트는 접속 즉시 `LoginReq`를 보내고 15초마다 하트비트를 보냅니다. 명령: `rooms`, `create [이름] [최대인원]`, `join <room_id>`, `start`(방장), `enter`(이동 알림을 받은 뒤), `leave`, `move <dx> <dy>`, `chat <text>`, sanctum용 `sstart`(방장이 게임 시작), `place <x> <y>`(시작 칸), `act <x> <y> <스킬 1~3> [tx ty]`(x y로 이동하고 스킬 사용, 3은 대상 칸 필요), `sleave`(로비로), `hb`, `raw <id> [hex]`, `quit`. 받은 패킷은 `<- JOINED_RES {...}`처럼 메시지 이름과 JSON으로 출력됩니다(`-quiet`: 상태/하트비트 숨김).
 
 ```
 alice> create arena 4          # 대기방 생성 (JOINED_RES)
@@ -222,7 +281,7 @@ ID 대역으로 담당 계층이 정해집니다.
 |---|---|---|
 | 1–999 | 게이트웨이 | `gateway.Server.routes` |
 | 1000–1099 | 로비 | `lobby.Lobby.routes` (로비 서버). `ENTER_GAME_REQ`(1020)만 게이트웨이가 직접 처리하고, 게임 서버가 응답(`ENTER_GAME_RES` 1021, `MOVE_TO_LOBBY_NOTI` 1019)합니다 |
-| 1100–1199 | 방 | `game.Room.routes` (게이트웨이가 게임 서버로 보내고, 게임 서버가 플레이어의 방으로 전달) |
+| 1100–1999 | 방 | 게임의 `RoomLogic.OnMessage` (게이트웨이가 게임 서버로 보내고, 게임 서버가 플레이어의 방으로 전달). 게임마다 100개씩: 1100–1199 sandbox, 1200–1299 sanctum, 다음 게임은 그다음 100개 |
 
 ### 핸들러 추가하는 법
 
@@ -243,13 +302,55 @@ func (r *Room) onMove(s *Session, req *pb.MoveReq) error { ... }
 - 같은 ID를 두 번 등록하거나 `Handle` 뒤에 `Use`를 호출하면 시작 시점에 panic으로 바로 드러납니다.
 - 등록은 서버 시작 시 끝내고 이후에는 읽기 전용이라 `Dispatch`에 락이 없습니다.
 
+## 브라우저 연결 (WebSocket)
+
+브라우저는 TCP 소켓을 열 수 없으므로 게이트웨이가 WebSocket으로도 연결을 받습니다. `-ws-listen :7001`(또는 `GATEWAY_WS_LISTEN`)을 주면 TCP(`-listen`)와 함께 WebSocket 수신부가 열리고, 핸드셰이크 경로는 `/ws`입니다. 연결된 뒤에는 TCP와 같은 패킷(길이 u32 + msg_id u16 + protobuf, 로그인 뒤에는 AES-GCM 암호화)을 그대로 주고받으므로 로그인, 키 교환, IAM 토큰 갱신, 로비, 게임 입장 흐름이 TCP 클라이언트와 같습니다.
+
+- **프레이밍**: 바이너리 메시지만 씁니다(텍스트 메시지는 연결을 끊습니다). 서버에서 클라이언트로 가는 메시지는 패킷 경계와 맞지 않을 수 있습니다. 한 메시지에 패킷 여러 개가 들어 있거나 한 패킷이 여러 메시지에 나뉘어 올 수 있으므로, 브라우저 클라이언트는 받은 바이트를 이어 붙인 뒤 길이 접두로 패킷을 잘라야 합니다. 클라이언트가 보낼 때는 패킷 하나를 메시지 하나로 보내면 됩니다.
+- **암호화**: 로그인 뒤의 패킷 암호화(X25519 + AES-GCM)는 WebSocket 위에서도 그대로 씁니다. 브라우저에서는 Web Crypto의 X25519를 지원하는 환경이거나 JS 라이브러리가 필요합니다. 운영에서는 이와 별개로 `wss`(TLS)를 쓰세요.
+- **TLS(wss)**: 로드 밸런서가 TLS를 끝내면 게이트웨이는 평문 WebSocket으로 받으면 됩니다. 게이트웨이가 직접 TLS를 끝내려면 `-ws-cert`, `-ws-key`를 줍니다. 페이지가 https이면 브라우저는 `wss`만 허용합니다.
+- **허용 출처**: 브라우저가 보내는 `Origin`을 확인합니다. `-ws-origins https://game.example.com,...`(또는 `GATEWAY_WS_ORIGINS`)에 적은 출처만 허용하고, 비워 두면 게이트웨이와 같은 호스트에서 서비스한 페이지만 허용합니다. `*`는 모든 출처를 허용하므로 개발에서만 쓰세요. `Origin`이 없는 요청(브라우저가 아닌 클라이언트)은 통과하며, 인증은 로그인 패킷의 토큰이 맡습니다.
+- **연결 수·시간 제한**: TCP와 같은 `MaxClients`, 로그인 제한 시간, 유휴 시간, 요청 속도 제한이 적용됩니다.
+- 테스트 클라이언트는 `-ws`를 주면 WebSocket으로 접속합니다: `go run ./cmd/testclient -ws -addr 127.0.0.1:7001 -player alice`.
+- 브라우저가 IAM(로그인, 토큰 갱신)에 직접 요청하는 경우에는 IAM 쪽 CORS 허용이 필요합니다(IAM README의 `iam.cors.allowed-origins`).
+
+## IAM 연동
+
+게임은 IAM(kotlin-iam)의 서비스 하나(`GAME`)입니다. 게이트웨이를 `-iam-url`로 띄우면 클라이언트는 IAM에 로그인해 받은 access token으로 게임에 로그인합니다.
+
+```
+클라이언트 ── IAM 로그인 ──▶ IAM                     access token 발급
+클라이언트 ── LOGIN_REQ{token, client_pub, org_id} ──▶ 게이트웨이
+                 게이트웨이 ── GET /api/auth/me ──────────▶ IAM  토큰 검증 + 계정 조회
+                 게이트웨이 ── GET /api/usage/services/GAME/access ─▶ IAM  플랜·권한·좌석 확인
+                 IAM 계정(UUID) → 숫자 플레이어 ID (iam_user 테이블)
+클라이언트 ── ENTER_GAME_REQ ──▶ 게이트웨이 ── POST /api/usage/services/GAME ─▶ IAM  사용 시간 차감
+                                  차감되면 게임 서버로 입장, 쿼터가 부족하면 ERR_QUOTA_EXCEEDED + 대기 시간
+```
+
+- **로그인 검증**: 토큰은 IAM이 매번 DB로 확인하므로(서명·만료·발급자, 활성 계정, 이메일 인증, 전체 로그아웃·비밀번호 재설정 이후 발급 여부) 로그아웃이나 비활성화가 바로 반영됩니다. IAM이 접근 확인에서 서비스 사용 자격이 없다고 하면(`no_seat`, `service_not_granted`, `service_not_in_plan` 등) `ERR_SERVICE_DENIED`로 로그인을 거절합니다. 쿼터가 소진된 상태(`quota_exhausted`)는 로그인은 되고 게임 입장만 막힙니다. 여러 조직에 속한 계정은 `LOGIN_REQ.org_id`로 조직을 지정해야 입장 때 차감할 수 있습니다.
+- **플레이어 ID**: IAM 계정 ID는 UUID이고 게임의 방·캐릭터는 숫자 ID를 쓰므로, 처음 로그인하는 계정에 다음 번호를 주고 이후 같은 번호를 씁니다(`iam_user` 테이블, `-dsn`/`GAME_DSN`의 MySQL). `-dsn`이 없으면 메모리에 두며 재시작하면 번호가 바뀌므로 로컬 확인용입니다. 번호로 IAM 계정을 되찾는 조회는 `store.Users.Lookup`입니다.
+- **토큰 갱신**: access token은 수명이 짧습니다. 클라이언트가 IAM에서 새 토큰을 받을 때마다 `TOKEN_UPDATE_REQ{token}`을 보내면 게이트웨이가 같은 계정의 토큰인지 확인하고 바꿉니다(응답은 `USER_INFO_RES`). 다른 계정의 토큰이면 연결을 끊습니다. 토큰이 만료된 채로 `USER_INFO_REQ`나 입장을 요청하면 `ERR_UNAUTHORIZED`("TOKEN_UPDATE_REQ로 새 토큰을 보내라")로 답하고 연결은 유지합니다.
+- **유저 정보 조회**: `USER_INFO_REQ`(본문 없음)는 IAM 계정 ID, 플레이어 ID, 이메일, 지금 서비스를 쓸 수 있는지(`allowed`, 안 되면 `reason`), 남은 1시간·1일 쿼터(초, -1은 제한 없음)를 `USER_INFO_RES`로 돌려줍니다. 매번 IAM에 물어보며, 한 연결은 1초에 한 번만 물을 수 있습니다(`ERR_RATE_LIMITED`).
+- **게임으로 이어지는 요청마다 사전 확인**(IAM의 답은 한 연결에서 `QuotaCacheTTL`(기본 3초) 동안 재사용하므로, 같은 요청을 연달아 보내도 IAM 호출은 그 시간에 한 번입니다. 토큰이 만료됐거나 IAM에 닿지 못한 실패는 재사용하지 않습니다): 방 만들기(`CREATE_ROOM_REQ`), 방 들어가기(`JOIN_ROOM_REQ`), 게임 시작(`START_GAME_REQ`)을 로비로 넘기기 전에 게이트웨이가 플레이어 본인의 토큰으로 IAM에 "게임 1회 비용(`-iam-usage-seconds`)만큼 지금 쓸 수 있는가"를 묻습니다(차감은 하지 않음). 쿼터가 모자라면 요청은 로비에 가지 않고 `ERR_QUOTA_EXCEEDED`와 `retry_after_seconds`로, 플랜·권한 문제면 `ERR_SERVICE_DENIED`로 거절합니다. 그래서 쿼터가 모자란 플레이어는 방을 만들거나 들어갈 수 없고 로비 조회만 합니다. 방장의 시작 요청에서도 확인하므로 쿼터가 중간에 소진돼도 게임이 시작되지 않습니다. 토큰이 만료됐으면 `ERR_UNAUTHORIZED`, IAM에 닿지 못하면 서버 불가 오류를 돌려주며 요청은 로비로 넘기지 않습니다. 이 확인은 요청마다 IAM을 호출하므로 방 목록 조회 같은 다른 요청에는 하지 않습니다.
+- **입장 시 차감**: 차감은 로그인이 아니라 게임 서버로 옮겨 가는(룸에 입장하는) `ENTER_GAME_REQ` 때 합니다. 게임 서버에 붙이기 전에 `-iam-usage-seconds`(기본 180초)만큼 플레이어 본인의 토큰으로 차감하고, 로그인과 로비·대기방 이용에는 차감이 없습니다.
+  - 플랜에 게임이 없거나 쿼터가 모자라면 입장하지 않고 로비로 돌려보냅니다. 쿼터 부족은 `ERR_QUOTA_EXCEEDED`와 `retry_after_seconds`(다시 쓸 수 있을 때까지 남은 초)로, 그 밖의 거절은 `ERR_SERVICE_DENIED`(메시지에 IAM 사유)로 알린 뒤 `LEFT_RES`가 따라옵니다. 이 플레이어는 로비에만 있을 수 있고, 쿼터가 풀린 뒤 새 게임으로 입장하면 됩니다.
+  - 토큰이 만료됐거나 IAM에 닿지 못한 경우는 로비로 보내지 않고 오류만 알립니다. 새 토큰을 보내거나 잠시 뒤 `ENTER_GAME_REQ`를 다시 보내면 됩니다.
+  - 이미 차감한 같은 룸으로 다시 들어오면(연결이 끊겨 다시 로그인한 경우 포함) 차감하지 않습니다. 차감한 룸 ID는 Redis의 사용자 항목(`paid`)에 기록하고, 게임 중인 사용자가 다시 로그인해도 게임 위치(`type`, `server`, `room`)는 유지합니다. 로비로 돌아가면 이 기록은 지워집니다.
+  - 차감 뒤 게이트웨이가 게임 서버에 붙이지 못한 경우에는 환급합니다.
+  - 게임 서버가 입장을 거절하거나(예약이 없거나 늦게 들어온 경우), 게임이 시작되기 전에 끝나서(인원 부족 등) 플레이어가 아무것도 얻지 못한 경우에도 환급합니다. 게임 서버가 로비로 돌려보내는 메시지(링크의 `KindLeave`)에 "제공하지 못함" 표시(`link.LeaveUnserved`)를 붙이면 게이트웨이가 그 차감을 IAM에 환급 요청합니다. 게임을 실제로 진행한 뒤의 퇴장이나 종료는 환급하지 않습니다. 게임 코드는 `RoomEnv.EjectUnserved`, `RoomEnv.EndUnserved`로 이를 표시합니다.
+- **설정**: `-iam-url`(`IAM_URL`), `-iam-service`(`IAM_SERVICE`, 기본 `GAME`), `-iam-usage-seconds`(기본 180, 0이면 차감 안 함), `-dsn`(`GAME_DSN`). IAM에는 서비스 `GAME`을 등록하고 플랜에 쿼터를 넣어야 합니다(IAM의 README 참고).
+- 테스트 클라이언트: `-iam-token <토큰> [-org <조직 ID>]`로 로그인하고 `me`(내 정보), `token <새 토큰>` 명령을 씁니다.
+
 ## 인증
 
 게이트웨이는 인증 설정이 없으면 시작하지 않습니다. 클라이언트는 연결 후 **첫 메시지로 `LoginReq`**를 보내야 하고(기본 10초 이내), 그 전의 다른 메시지는 `NOT_LOGGED_IN`으로 연결이 종료됩니다.
 
 - `-dev`: `LoginReq.token`을 플레이어 ID로 그대로 신뢰합니다. **로컬 개발 전용**입니다.
+- `-ws-listen <주소>`, `-ws-origins <출처,...>`, `-ws-cert`, `-ws-key`: 브라우저용 WebSocket 수신부입니다. 위의 "브라우저 연결" 참고.
 - `-secret <값>` (또는 `GATEWAY_SECRET`): HMAC-SHA256 서명 토큰을 검증합니다. 형식은 `<playerID>.<만료unix>.<hex 서명>`이고 로그인 서버에서 `gateway.HMACAuth.Issue`로 발급합니다. 테스트 클라이언트는 `-secret`을 주면 토큰을 직접 서명해 보냅니다.
-- 다른 방식(JWT 등)은 `gateway.Authenticator` 인터페이스(`Authenticate(token string) (playerID, error)`)만 구현하면 됩니다.
+- `-iam-url <주소>` (또는 `IAM_URL`): **IAM 로그인**입니다. 아래 "IAM 연동" 참고.
+- 다른 방식은 `gateway.Authenticator` 인터페이스(`Authenticate(token string) (playerID, error)`)만 구현하면 됩니다.
 
 **주의: 토큰은 키 교환 전에 평문으로 전송됩니다.** 로그인이 성공해야 키를 교환하는 구조라서 `LoginReq`는 암호화할 수 없습니다. 토큰을 엿본 공격자는 만료 전까지 그 토큰으로 로그인할 수 있으므로 토큰 TTL을 짧게(수십 초~수 분) 두고, 가능하면 로그인 서버가 1회용으로 발급하게 하세요. 이 부분은 게이트웨이 앞단에 SSL(TLS) 서버를 두어서 해결합니다. 아래 "메시지 암호화"의 "SSL 서버를 앞단에 두기"를 보세요.
 
@@ -346,16 +447,6 @@ protoc -I proto --go_out=internal/pb --go_opt=paths=source_relative proto/game.p
 
 다른 언어 클라이언트(Unity/C#, 웹 등)는 같은 `.proto`로 코드를 생성해 쓰면 됩니다.
 
-## 다음 단계
-
-- 간단한 로직 구현
-- 로비 서버가 비정상 종료될 때 남는 참가자 수를 정리하는 방법(인스턴스 하트비트/TTL)
-- 상태관리: 유저의 상태가 변하면 해당 내용을 캐시에 저장 (TTL 정책)
-- 재접속이 확인되는 경우(세션이 있는 유저의 재접속)시 상태 복구. 복구 위치는 규칙에 따라 변동
-- 방 목록 외의 영속 저장(유저 데이터 등), 메트릭(Prometheus), 매치메이킹은 아직 없습니다. 게임 루프 안에서 DB를 직접 호출하지 않고 별도 goroutine/큐로 비동기 저장
-- Room에 대한 기준을 정리하고 적당한 규모의 참여자가 들어올 수 있도록 구성
-- 패킷에 시퀀스/ACK가 없어서 신뢰성은 TCP에 의존합니다. 위치 데이터는 UDP를 통해 처리
-
 ## 테스트
 
 ```bash
@@ -364,7 +455,7 @@ go test -fuzz FuzzUnmarshal ./internal/pb      # 선택: 메시지 디코더 퍼
 go test -fuzz '^FuzzRead$' ./internal/packet   # 선택: 패킷 프레임 퍼징 (FuzzReadSealed, FuzzSealedRoundTrip도 같은 방식)
 ```
 
-`internal/e2e`는 게이트웨이·로비 서버·게임 서버를 실제로 띄워(로비는 메모리 저장소, Redis는 메모리 구현) 로그인 후 로비 대기, 방 생명주기, 게임 시작(방장 검증·상태 전환·게임 서버 선택·참석자만 입장·미입장 예약 만료·로비 서버 두 대 사이 이동 알림·게임 서버 없음/가득 참/죽은 서버 처리), 대기방 이벤트(입장·퇴장 시 룸 업데이트, 방장 퇴장 시 방 해산, 게임 중 나가기 무시, 로비 서버 두 대 사이 전달), 로비의 DB 반영(생성·인원 변경·비활성화), 로비 서버 2대가 같은 방 목록·정원을 공유하는지, 게임 서버만 죽었을 때 로비 대기자는 유지되는지, 이동 브로드캐스트, 중복 로그인, ID별 라우팅 오류(연결 유지 확인), 인증/로그인·유휴 타임아웃, 패킷 크기 제한, 레이트리밋, 접속자 상한, 쪼개진/붙은 패킷, 게임 서버 다운 시 동작을 검증합니다. 암호화는 중계 프록시로 실제 전송 바이트를 가로채 채팅·방 이름·플레이어 ID가 보이지 않는지, 그리고 변조·재전송·로그인 후 평문 패킷·잘못된 공개키가 모두 거절되는지 확인합니다. `internal/secure`는 HKDF를 RFC 5869 테스트 벡터로 검증합니다.
+`internal/gamehost`는 가짜 게임으로 호스트가 방 로직을 호출하는 방식(입장 응답에 게임이 값을 추가, 메시지 대역, 다른 게임 방 요청 거절, 서버마다 자기 게임 실행, 방 종료·강퇴·인원 상한·방 닫힘 훅)을 검증하고, `games/sanctum`은 맵 생성(연결성·해시·저장 데이터 복원)·이동 규칙·스킬 범위·크리티컬 확률을 단위 테스트로, 실제 게임 서버를 띄워 대기·시작·배치·턴·시간 초과·성소·사망·퇴장·보상·맵 중복 저장·저장소 실패·로그를 검증하고, `internal/e2e`는 게이트웨이·로비 서버·게임 서버를 실제로 띄워(로비는 메모리 저장소, Redis는 메모리 구현) 로그인 후 로비 대기, 방 생명주기, 게임 시작(방장 검증·상태 전환·게임 서버 선택·참석자만 입장·미입장 예약 만료·로비 서버 두 대 사이 이동 알림·게임 서버 없음/가득 참/죽은 서버 처리·로비가 자기 게임의 게임 서버만 고르는지), 대기방 이벤트(입장·퇴장 시 룸 업데이트, 방장 퇴장 시 방 해산, 게임 중 나가기 무시, 로비 서버 두 대 사이 전달), 로비의 DB 반영(생성·인원 변경·비활성화), 로비 서버 2대가 같은 방 목록·정원을 공유하는지, 게임 서버만 죽었을 때 로비 대기자는 유지되는지, 이동 브로드캐스트, 중복 로그인, ID별 라우팅 오류(연결 유지 확인), 인증/로그인·유휴 타임아웃, 패킷 크기 제한, 레이트리밋, 접속자 상한, 쪼개진/붙은 패킷, 게임 서버 다운 시 동작을 검증합니다. 암호화는 중계 프록시로 실제 전송 바이트를 가로채 채팅·방 이름·플레이어 ID가 보이지 않는지, 그리고 변조·재전송·로그인 후 평문 패킷·잘못된 공개키가 모두 거절되는지 확인합니다. `internal/secure`는 HKDF를 RFC 5869 테스트 벡터로 검증합니다. `internal/iam`은 가짜 HTTP 서버로 IAM 응답(401·429·422 등) 해석을, `internal/e2e/iam_test.go`는 IAM 모양의 가짜 서버를 붙인 게이트웨이로 IAM 로그인(계정 번호 유지, 거절 사유), 내 정보 조회·토큰 갱신, 입장 시 차감과 쿼터 초과 응답을 검증합니다.
 
 ### 통합 테스트 (로컬 Redis·MySQL)
 
@@ -385,6 +476,8 @@ GOSOCKET_TEST_DSN='user:pass@tcp(127.0.0.1:4406)/go_socket' \
 | `GOSOCKET_TEST_REDIS_DB` | Redis DB 번호, 기본 `15` |
 | `GOSOCKET_TEST_REDIS_PASSWORD` | Redis 비밀번호(선택) |
 | `GOSOCKET_TEST_DSN` | MySQL DSN (`mysql` 태그일 때 필수, 없으면 skip) |
+
+게임별 테스트(규칙 단위 테스트, MySQL 저장소 테스트)는 각 게임 폴더의 README를 보세요. `internal/store`의 MySQL 테스트는 `db/schema.sql`을 적용한 DB에서 `GOSOCKET_TEST_DSN='...' go test -tags mysql ./internal/store`로 확인합니다. `internal/e2e`에는 게임 한 판을 로비에서 시작해 게이트웨이·게임 서버를 거쳐 로비로 돌아오기까지 전체 경로로 확인하는 테스트도 있습니다.
 
 `mysql` 태그 없이 실행하면 방 테이블만 메모리 구현입니다. 서버 이름과 플레이어 ID는 실행마다 고유하게 만들고, 끝나면 자기가 만든 Redis 키(유저 위치, 방 멤버, inbox, 게임 서버 등록)를 지웁니다. 방 행은 MySQL에 비활성(status 0)으로 남습니다. 로비가 다른 게임 서버를 고르지 않도록 해당 Redis DB에 게임 서버가 이미 등록되어 있으면 테스트를 건너뜁니다. 실행 중인 개발 서버가 쓰는 DB와 다른 번호를 쓰세요.
 

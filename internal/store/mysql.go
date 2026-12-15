@@ -212,6 +212,14 @@ func (s *MySQL) Disband(ctx context.Context, id uint64) error {
 	return ErrRoomNotFound
 }
 
+// Finish closes the room in one UPDATE; a room that is closed already matches nothing.
+func (s *MySQL) Finish(ctx context.Context, id uint64) error {
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE room SET status = ?, participants = 0, updated_at = NOW() WHERE id = ? AND status <> ?",
+		StatusInactive, id, StatusInactive)
+	return err
+}
+
 func (s *MySQL) ListActive(ctx context.Context, limit int) ([]Room, error) {
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT id, name, participants FROM room WHERE status = ? ORDER BY id LIMIT ?", StatusActive, limit)

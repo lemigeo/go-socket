@@ -15,6 +15,7 @@ const (
 	CreateFull      byte = 1 // the game server hosts as many rooms as it can
 	CreateBad       byte = 2 // the request is invalid
 	CreateConflict  byte = 3 // a room with this ID exists for other attendees
+	CreateWrongGame byte = 4 // the game server runs another game than the request names
 	maxAttendees         = 1024
 	maxCreateString      = 0xFFFF
 )
@@ -27,11 +28,13 @@ var ErrBadCreateRoom = errors.New("link: malformed create-room payload")
 type CreateRoom struct {
 	RoomID     string
 	RoomName   string
+	Game       string // the game the room is for; the game server must run it
+	Owner      string // the player that started the game (may be empty); games can give the creator special rights
 	MaxPlayers uint16
 	Attendees  []string
 }
 
-// Marshal encodes c: RoomID and RoomName as uint16-length-prefixed strings,
+// Marshal encodes c: RoomID, RoomName, Game and Owner as uint16-length-prefixed strings,
 // MaxPlayers (uint16), the attendee count (uint16) and the attendees as
 // uint16-length-prefixed strings. Strings longer than 65535 bytes are cut.
 func (c CreateRoom) Marshal() []byte {
@@ -45,6 +48,8 @@ func (c CreateRoom) Marshal() []byte {
 	}
 	put(c.RoomID)
 	put(c.RoomName)
+	put(c.Game)
+	put(c.Owner)
 	buf = binary.BigEndian.AppendUint16(buf, c.MaxPlayers)
 	n := len(c.Attendees)
 	if n > maxAttendees {
@@ -78,6 +83,12 @@ func ParseCreateRoom(b []byte) (CreateRoom, error) {
 		return CreateRoom{}, ErrBadCreateRoom
 	}
 	if c.RoomName, ok = str(); !ok {
+		return CreateRoom{}, ErrBadCreateRoom
+	}
+	if c.Game, ok = str(); !ok {
+		return CreateRoom{}, ErrBadCreateRoom
+	}
+	if c.Owner, ok = str(); !ok {
 		return CreateRoom{}, ErrBadCreateRoom
 	}
 	if len(b) < 4 {

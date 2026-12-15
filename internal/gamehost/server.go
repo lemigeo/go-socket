@@ -1,9 +1,13 @@
-// Package game is the game server: the rooms (one goroutine each) and the TCP
-// listener the gateways and the lobby servers connect to. A lobby server asks
-// for a room and names the players that may enter it (KindCreateRoom); the
-// gateway later asks to seat a player (KindEnter), which succeeds only for the
-// players on that list.
-package game
+// Package gamehost is what every game server has in common: the TCP listener
+// the gateways and the lobby servers connect to, the rooms (one goroutine
+// each), and the registration in Redis. A lobby server asks for a room and
+// names the players that may enter it (KindCreateRoom); the gateway later asks
+// to seat a player (KindEnter), which succeeds only for the players on that
+// list.
+//
+// What happens inside a room is up to the Game the server is given (see
+// Game and RoomLogic); the games live in their own packages under games/.
+package gamehost
 
 import (
 	"context"
@@ -22,6 +26,9 @@ import (
 
 // Config configures the game server. Zero values select defaults.
 type Config struct {
+	// Game is the game this server runs. Required.
+	Game Game
+
 	ListenAddr     string // internal address gateways connect to
 	TickRate       int    // room simulation ticks per second
 	MaxRoomPlayers int    // upper bound for a room's capacity
@@ -30,6 +37,11 @@ type Config struct {
 	// ReserveTTL is how long an attendee may take to enter the room that was
 	// created for them before the reservation ends.
 	ReserveTTL time.Duration
+
+	// OnRoomClose is called with the room's ID whenever a room is dropped: it
+	// ended, it emptied out or nobody came. It runs on the hub's goroutine, so
+	// it must not block (queue the database work).
+	OnRoomClose func(roomID string)
 
 	// Name identifies this game server in Redis. Defaults to the host name;
 	// give every instance its own.
@@ -88,6 +100,9 @@ type Server struct {
 }
 
 func NewServer(cfg Config) *Server {
+	if cfg.Game == nil {
+		panic("gamehost: Config.Game is required")
+	}
 	cfg.setDefaults()
 	loc := registry.NewAsync(cfg.Registry, hubInbox, cfg.Logger)
 	return &Server{
@@ -203,12 +218,12 @@ func (s *Server) register(ctx context.Context) error {
 		port = ta.Port
 	}
 	info := registry.ServerInfo{
-		Type: registry.TypeGame, Name: s.cfg.Name, IP: s.advertiseIP(), Port: port, MaxRooms: s.cfg.MaxRooms,
+		Type: registry.TypeGame, Name: s.cfg.Name, Game: s.cfg.Game.Name(), IP: s.advertiseIP(), Port: port, MaxRooms: s.cfg.MaxRooms,
 	}
 	if err := s.cfg.Registry.RegisterServer(ctx, info); err != nil {
 		return fmt.Errorf("game: cannot register %q in the registry: %w", s.cfg.Name, err)
 	}
-	s.log.Info("registered game server", "name", info.Name, "ip", info.IP, "port", info.Port, "max_rooms", info.MaxRooms)
+	s.log.Info("registered game server", "name", info.Name, "game", info.Game, "ip", info.IP, "port", info.Port, "max_rooms", info.MaxRooms)
 	return nil
 }
 

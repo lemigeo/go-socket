@@ -36,6 +36,11 @@ func (a *Async) SetUserLocation(userID, serverType, serverName string) {
 	})
 }
 
+// EnterLobby queues recording a login to a lobby server (see Registry.EnterLobby).
+func (a *Async) EnterLobby(userID, lobbyName string) {
+	a.submit("enter lobby", func(ctx context.Context) error { return a.reg.EnterLobby(ctx, userID, lobbyName) })
+}
+
 // RemoveUser queues the removal of a user.
 func (a *Async) RemoveUser(userID string) {
 	a.submit("remove user", func(ctx context.Context) error { return a.reg.RemoveUser(ctx, userID) })

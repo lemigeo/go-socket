@@ -1,4 +1,4 @@
-package game
+package gamehost
 
 import (
 	"context"
@@ -26,6 +26,8 @@ const (
 	evDisconnect
 	evData
 	evLinkClosed
+	evRoomEject // a room sends one of its players to the lobby
+	evRoomEnd   // a room is over
 )
 
 // event is everything the link readers tell the hub about.
@@ -35,6 +37,11 @@ type event struct {
 	session uint64
 	msgID   uint16
 	payload []byte
+	rh      *roomHandle // evRoomEject, evRoomEnd
+	sess    *Session    // evRoomEject
+	// unserved: the players sent to the lobby got nothing for entering
+	// (evRoomEject, evRoomEnd); the gateway refunds them.
+	unserved bool
 }
 
 type roomHandle struct {
@@ -96,6 +103,18 @@ func (h *Hub) post(ev event) {
 	}
 }
 
+// postFromRoom queues an event sent by a room's goroutine. The hub's inbox
+// may be full while the hub is itself waiting for the room's inbox, so it
+// never blocks the room.
+func (h *Hub) postFromRoom(ev event) {
+	select {
+	case h.events <- ev:
+	case <-h.stopped:
+	default:
+		go h.post(ev)
+	}
+}
+
 // Run processes events until ctx is cancelled.
 func (h *Hub) Run(ctx context.Context) {
 	defer close(h.stopped)
@@ -124,6 +143,10 @@ func (h *Hub) Run(ctx context.Context) {
 				h.onData(ev)
 			case evLinkClosed:
 				h.onLinkClosed(ev.link)
+			case evRoomEject:
+				h.onRoomEject(ev.rh, ev.sess, ev.unserved)
+			case evRoomEnd:
+				h.onRoomEnd(ev.rh, ev.unserved)
 			}
 		}
 	}
@@ -141,9 +164,15 @@ func (h *Hub) createRoom(payload []byte) byte {
 	if err != nil || req.RoomID == "" || len(req.RoomID) > maxRoomIDLen {
 		return link.CreateBad
 	}
+	if req.Game != h.cfg.Game.Name() {
+		return link.CreateWrongGame
+	}
 	max := int(req.MaxPlayers)
 	if max <= 0 || max > h.cfg.MaxRoomPlayers {
 		max = h.cfg.MaxRoomPlayers
+	}
+	if c, ok := h.cfg.Game.(Capped); ok && max > c.MaxPlayers() {
+		max = c.MaxPlayers()
 	}
 	if len(req.Attendees) == 0 || len(req.Attendees) > max {
 		return link.CreateBad
@@ -172,7 +201,7 @@ func (h *Hub) createRoom(payload []byte) byte {
 
 	rh := &roomHandle{
 		id:        req.RoomID,
-		name:      sanitize(req.RoomName, maxRoomName),
+		name:      Sanitize(req.RoomName, maxRoomName),
 		max:       max,
 		attendees: attendees,
 		pending:   make(map[string]struct{}, len(attendees)),
@@ -187,7 +216,15 @@ func (h *Hub) createRoom(payload []byte) byte {
 		}
 		h.reserved[p] = rh.id
 	}
-	rh.room = newRoom(rh.id, rh.name, rh.max, h.cfg.TickRate, h.log)
+	owner := ""
+	if _, ok := attendees[req.Owner]; ok {
+		owner = req.Owner
+	}
+	rh.room = newRoom(h.cfg.Game, rh.id, rh.name, owner, rh.max, h.cfg.TickRate, h.log,
+		func(s *Session, unserved bool) {
+			h.postFromRoom(event{kind: evRoomEject, rh: rh, sess: s, unserved: unserved})
+		},
+		func(unserved bool) { h.postFromRoom(event{kind: evRoomEnd, rh: rh, unserved: unserved}) })
 	h.rooms[rh.id] = rh
 	go rh.room.run(h.ctx)
 	h.publishRooms()
@@ -250,10 +287,72 @@ func (h *Hub) onEnter(ev event) {
 // back to the lobby, the client is told to go there, and the gateway stops
 // routing its room messages to this server.
 func (h *Hub) turnAway(s *Session) {
+	h.sendToLobby(s, true)
+	h.log.Info("player refused: not an attendee", "player", s.PlayerID)
+}
+
+// sendToLobby puts the player's state in Redis back to the lobby, tells the
+// client to go there and makes the gateway stop routing its room messages here.
+// unserved tells the gateway that the player got nothing for entering, so it
+// gives back what the player was charged (link.LeaveUnserved).
+func (h *Hub) sendToLobby(s *Session, unserved bool) {
 	h.loc.ReturnToLobby(s.PlayerID)
 	s.Send(pb.MsgMoveToLobbyNoti, nil)
-	s.key.link.Send(link.Frame{Kind: link.KindLeave, Session: s.key.id})
-	h.log.Info("player refused: not an attendee", "player", s.PlayerID)
+	f := link.Frame{Kind: link.KindLeave, Session: s.key.id}
+	if unserved {
+		f.Payload = []byte{link.LeaveUnserved}
+	}
+	s.key.link.Send(f)
+}
+
+// onRoomEject is a room sending one of its players to the lobby.
+func (h *Hub) onRoomEject(rh *roomHandle, s *Session, unserved bool) {
+	if s == nil || s.room != rh {
+		return // left already
+	}
+	h.sendToLobby(s, unserved)
+	h.releaseInLobby(rh, s.PlayerID)
+	h.removeSession(s)
+	h.log.Debug("player sent to the lobby", "player", s.PlayerID, "room", rh.id)
+}
+
+// releaseInLobby makes the player's lobby server forget the room: the lobby
+// still has the player in the room they were called to, and would refuse a new
+// room or a join until then. It is the same notice the lobby sends when a
+// waiting room is closed, so the client gets ROOM_CLOSED_NOTI and the room is
+// gone from the member list in Redis.
+func (h *Hub) releaseInLobby(rh *roomHandle, player string) {
+	roomID, name := rh.id, rh.name
+	h.loc.Do(func(ctx context.Context, reg registry.Registry) {
+		_ = reg.RemoveRoomMember(ctx, roomID, player)
+		if loc, ok, err := reg.GetUserLocation(ctx, player); err == nil && ok && loc.Lobby != "" {
+			_ = reg.PushNotice(ctx, loc.Lobby, registry.Notice{Kind: registry.NoticeClosed, Player: player, RoomID: roomID, RoomName: name})
+		}
+	})
+}
+
+// onRoomEnd is a room declaring itself over: everybody goes back to the lobby,
+// the reservations that were never used end and the room closes.
+func (h *Hub) onRoomEnd(rh *roomHandle, unserved bool) {
+	if h.rooms[rh.id] != rh {
+		return
+	}
+	for _, s := range h.sessions {
+		if s.room == rh {
+			h.sendToLobby(s, unserved)
+			h.releaseInLobby(rh, s.PlayerID)
+			h.removeSession(s)
+		}
+	}
+	for p := range rh.pending {
+		if h.reserved[p] == rh.id {
+			delete(h.reserved, p)
+			h.loc.ReturnToLobby(p)
+			h.releaseInLobby(rh, p)
+		}
+	}
+	rh.pending = map[string]struct{}{}
+	h.closeIfDone(rh)
 }
 
 // expire ends the reservations that were not used in time and drops the rooms
@@ -314,6 +413,9 @@ func (h *Hub) closeIfDone(rh *roomHandle) {
 		return
 	}
 	delete(h.rooms, rh.id)
+	if h.cfg.OnRoomClose != nil {
+		h.cfg.OnRoomClose(rh.id)
+	}
 	rh.room.post(roomEvent{kind: roomStop})
 	h.publishRooms()
 	h.log.Debug("room closed", "room", rh.id)

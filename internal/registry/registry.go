@@ -6,7 +6,7 @@
 //
 //	user:<userID>                hash  type=lobby|game, server=<server name>,
 //	                                   lobby=<name of the lobby server the user logged in to>
-//	server:<type>:<name>         hash  type, name, ip, port, max_rooms, rooms
+//	server:<type>:<name>         hash  type, name, game, ip, port, max_rooms, rooms
 //	servers:<type>               set   names of the registered servers of a type
 //	room:<roomID>:members        set   player IDs waiting in a lobby room
 //	lobby:<name>:inbox           list  notices for the players of one lobby server
@@ -36,6 +36,7 @@ const (
 type ServerInfo struct {
 	Type     string
 	Name     string
+	Game     string // the game the server runs (see gamehost.Game); empty for other types
 	IP       string
 	Port     int
 	MaxRooms int // how many rooms the server can host
@@ -64,13 +65,30 @@ type Notice struct {
 
 // Location is where a user is. Lobby is the lobby server the user logged in
 // to; it is kept while the user is in a game, so the user can be sent back.
-type Location struct{ Type, Server, Lobby string }
+type Location struct {
+	Type, Server, Lobby string
+	// Room is the game room the user was moved to (empty in the lobby, or
+	// when the location was set without a room).
+	Room string
+	// Paid is the room the gateway charged the user's plan for. A user who
+	// comes back to the same room after a lost connection is not charged again.
+	Paid string
+}
 
 // Registry is the shared data store.
 type Registry interface {
 	// SetUserLocation records where a user is. Recording the lobby also
 	// records it as the user's own lobby server.
 	SetUserLocation(ctx context.Context, userID, serverType, serverName string) error
+	// EnterLobby records that a user logged in to a lobby server. A user who
+	// is in a game room (a player whose connection was lost and who logs in
+	// again) stays in it, and only the lobby server to return to is updated,
+	// so the player can still ENTER_GAME_REQ the same room.
+	EnterLobby(ctx context.Context, userID, lobbyName string) error
+	// SetUserGame records that a user was moved to a game room on a game server.
+	SetUserGame(ctx context.Context, userID, serverName, roomID string) error
+	// SetUserPaid records that the user's plan was charged for entering room roomID.
+	SetUserPaid(ctx context.Context, userID, roomID string) error
 	// GetUserLocation returns where a user is; ok is false for an unknown user.
 	GetUserLocation(ctx context.Context, userID string) (loc Location, ok bool, err error)
 	// ReturnToLobby moves a user back to the lobby server it logged in to. It
@@ -133,7 +151,34 @@ func (r *Redis) SetUserLocation(ctx context.Context, userID, serverType, serverN
 	if serverType == TypeLobby {
 		args = append(args, "lobby", serverName)
 	}
-	_, err := r.c.Do(ctx, args...)
+	if _, err := r.c.Do(ctx, args...); err != nil {
+		return err
+	}
+	if serverType == TypeLobby {
+		return r.forgetRoom(ctx, userID)
+	}
+	return nil
+}
+
+func (r *Redis) EnterLobby(ctx context.Context, userID, lobbyName string) error {
+	v, err := r.c.Do(ctx, "HGET", userKey(userID), "type")
+	if err != nil {
+		return err
+	}
+	if t, _ := v.(string); t == TypeGame {
+		_, err = r.c.Do(ctx, "HSET", userKey(userID), "lobby", lobbyName)
+		return err
+	}
+	return r.SetUserLocation(ctx, userID, TypeLobby, lobbyName)
+}
+
+func (r *Redis) SetUserGame(ctx context.Context, userID, serverName, roomID string) error {
+	_, err := r.c.Do(ctx, "HSET", userKey(userID), "type", TypeGame, "server", serverName, "room", roomID)
+	return err
+}
+
+func (r *Redis) SetUserPaid(ctx context.Context, userID, roomID string) error {
+	_, err := r.c.Do(ctx, "HSET", userKey(userID), "paid", roomID)
 	return err
 }
 
@@ -142,7 +187,7 @@ func (r *Redis) GetUserLocation(ctx context.Context, userID string) (Location, b
 	if err != nil || len(h) == 0 {
 		return Location{}, false, err
 	}
-	return Location{Type: h["type"], Server: h["server"], Lobby: h["lobby"]}, true, nil
+	return Location{Type: h["type"], Server: h["server"], Lobby: h["lobby"], Room: h["room"], Paid: h["paid"]}, true, nil
 }
 
 func (r *Redis) ReturnToLobby(ctx context.Context, userID string) error {
@@ -154,7 +199,15 @@ func (r *Redis) ReturnToLobby(ctx context.Context, userID string) error {
 	if lobby == "" {
 		return nil
 	}
-	_, err = r.c.Do(ctx, "HSET", userKey(userID), "type", TypeLobby, "server", lobby)
+	if _, err = r.c.Do(ctx, "HSET", userKey(userID), "type", TypeLobby, "server", lobby); err != nil {
+		return err
+	}
+	return r.forgetRoom(ctx, userID)
+}
+
+// forgetRoom drops the game room (and its charge) of a user who is in the lobby.
+func (r *Redis) forgetRoom(ctx context.Context, userID string) error {
+	_, err := r.c.Do(ctx, "HDEL", userKey(userID), "room", "paid")
 	return err
 }
 
@@ -186,7 +239,7 @@ func serverFromHash(t string, h map[string]string) (ServerInfo, bool) {
 	}
 	max, _ := strconv.Atoi(h["max_rooms"])
 	rooms, _ := strconv.Atoi(h["rooms"])
-	return ServerInfo{Type: t, Name: h["name"], IP: h["ip"], Port: port, MaxRooms: max, Rooms: rooms}, true
+	return ServerInfo{Type: t, Name: h["name"], Game: h["game"], IP: h["ip"], Port: port, MaxRooms: max, Rooms: rooms}, true
 }
 
 func (r *Redis) GetServer(ctx context.Context, t, name string) (ServerInfo, bool, error) {
@@ -277,7 +330,7 @@ func (r *Redis) PopNotice(ctx context.Context, lobbyName string) (Notice, bool, 
 
 func (r *Redis) RegisterServer(ctx context.Context, i ServerInfo) error {
 	if _, err := r.c.Do(ctx, "HSET", serverKey(i.Type, i.Name),
-		"type", i.Type, "name", i.Name, "ip", i.IP,
+		"type", i.Type, "name", i.Name, "game", i.Game, "ip", i.IP,
 		"port", strconv.Itoa(i.Port), "max_rooms", strconv.Itoa(i.MaxRooms),
 		"rooms", strconv.Itoa(i.Rooms)); err != nil {
 		return err
@@ -324,7 +377,39 @@ func (m *Memory) SetUserLocation(_ context.Context, userID, serverType, serverNa
 	loc.Type, loc.Server = serverType, serverName
 	if serverType == TypeLobby {
 		loc.Lobby = serverName
+		loc.Room, loc.Paid = "", ""
 	}
+	m.users[userID] = loc
+	return nil
+}
+
+func (m *Memory) EnterLobby(ctx context.Context, userID, lobbyName string) error {
+	m.mu.Lock()
+	loc, ok := m.users[userID]
+	if ok && loc.Type == TypeGame {
+		loc.Lobby = lobbyName
+		m.users[userID] = loc
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+	return m.SetUserLocation(ctx, userID, TypeLobby, lobbyName)
+}
+
+func (m *Memory) SetUserGame(_ context.Context, userID, serverName, roomID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	loc := m.users[userID]
+	loc.Type, loc.Server, loc.Room = TypeGame, serverName, roomID
+	m.users[userID] = loc
+	return nil
+}
+
+func (m *Memory) SetUserPaid(_ context.Context, userID, roomID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	loc := m.users[userID]
+	loc.Paid = roomID
 	m.users[userID] = loc
 	return nil
 }
@@ -341,6 +426,7 @@ func (m *Memory) ReturnToLobby(_ context.Context, userID string) error {
 	defer m.mu.Unlock()
 	if l, ok := m.users[userID]; ok && l.Lobby != "" {
 		l.Type, l.Server = TypeLobby, l.Lobby
+		l.Room, l.Paid = "", ""
 		m.users[userID] = l
 	}
 	return nil

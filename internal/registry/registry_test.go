@@ -38,11 +38,11 @@ func TestRedisKeys(t *testing.T) {
 		t.Fatal("user key survived RemoveUser")
 	}
 
-	info := ServerInfo{Type: TypeGame, Name: "game-1", IP: "10.0.0.5", Port: 9000, MaxRooms: 1000}
+	info := ServerInfo{Type: TypeGame, Name: "game-1", Game: "sandbox", IP: "10.0.0.5", Port: 9000, MaxRooms: 1000}
 	if err := r.RegisterServer(ctx, info); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"type": "game", "name": "game-1", "ip": "10.0.0.5", "port": "9000", "max_rooms": "1000", "rooms": "0"}
+	want := map[string]string{"type": "game", "name": "game-1", "game": "sandbox", "ip": "10.0.0.5", "port": "9000", "max_rooms": "1000", "rooms": "0"}
 	if got := srv.Hash("server:game:game-1"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("server hash = %v", got)
 	}
@@ -74,7 +74,7 @@ func TestAsyncAppliesInOrderAndFlushes(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return")
 	}
-	if l, _ := m.User("7"); l != (Location{TypeGame, "g1", "l1"}) {
+	if l, _ := m.User("7"); l != (Location{Type: TypeGame, Server: "g1", Lobby: "l1"}) {
 		t.Fatalf("user 7 = %+v", l)
 	}
 	if _, ok := m.User("8"); ok {
@@ -106,13 +106,13 @@ func contract(t *testing.T, reg Registry) {
 	}
 	_ = reg.SetUserLocation(ctx, "u1", TypeLobby, "lobby-a")
 	_ = reg.SetUserLocation(ctx, "u1", TypeGame, "game-1")
-	if l, ok, _ := reg.GetUserLocation(ctx, "u1"); !ok || l != (Location{TypeGame, "game-1", "lobby-a"}) {
+	if l, ok, _ := reg.GetUserLocation(ctx, "u1"); !ok || l != (Location{Type: TypeGame, Server: "game-1", Lobby: "lobby-a"}) {
 		t.Fatalf("in game: %+v ok=%v", l, ok)
 	}
 	if err := reg.ReturnToLobby(ctx, "u1"); err != nil {
 		t.Fatal(err)
 	}
-	if l, _, _ := reg.GetUserLocation(ctx, "u1"); l != (Location{TypeLobby, "lobby-a", "lobby-a"}) {
+	if l, _, _ := reg.GetUserLocation(ctx, "u1"); l != (Location{Type: TypeLobby, Server: "lobby-a", Lobby: "lobby-a"}) {
 		t.Fatalf("back in the lobby: %+v", l)
 	}
 	_ = reg.RemoveUser(ctx, "u1")
@@ -254,5 +254,29 @@ func TestAsyncDoRejectsWhenFull(t *testing.T) {
 	}
 	if a.Do(func(context.Context, Registry) {}) {
 		t.Fatal("second job should be rejected")
+	}
+}
+
+func TestGameRoomAndPaidAreKept(t *testing.T) {
+	ctx := context.Background()
+	reg := NewMemory()
+	_ = reg.SetUserLocation(ctx, "u1", TypeLobby, "lobby-a")
+	_ = reg.SetUserGame(ctx, "u1", "game-1", "42")
+	_ = reg.SetUserPaid(ctx, "u1", "42")
+	l, _, _ := reg.GetUserLocation(ctx, "u1")
+	if l != (Location{Type: TypeGame, Server: "game-1", Lobby: "lobby-a", Room: "42", Paid: "42"}) {
+		t.Fatalf("location: %+v", l)
+	}
+	// Logging in again while in a game keeps the game, and only notes the lobby server.
+	_ = reg.EnterLobby(ctx, "u1", "lobby-b")
+	l, _, _ = reg.GetUserLocation(ctx, "u1")
+	if l.Type != TypeGame || l.Server != "game-1" || l.Lobby != "lobby-b" || l.Room != "42" {
+		t.Fatalf("after login: %+v", l)
+	}
+	// In the lobby, a login is a plain move to that lobby.
+	_ = reg.ReturnToLobby(ctx, "u1")
+	_ = reg.EnterLobby(ctx, "u1", "lobby-c")
+	if l, _, _ = reg.GetUserLocation(ctx, "u1"); l.Type != TypeLobby || l.Server != "lobby-c" || l.Lobby != "lobby-c" {
+		t.Fatalf("lobby login: %+v", l)
 	}
 }

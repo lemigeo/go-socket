@@ -26,3 +26,20 @@ CREATE TABLE IF NOT EXISTS room (
     KEY idx_room_status (status)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4;
+
+-- 이미 room 테이블을 만들어 둔 DB는 아래만 실행하면 된다.
+--   ALTER TABLE room
+--       ADD COLUMN status TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '0: 비활성, 1: 활성' AFTER participants,
+--       ADD KEY idx_room_status (status);
+
+-- iam_user: IAM(kotlin-iam) 계정과 게임이 쓰는 숫자 유저 ID(uid)의 연결. IAM 계정 ID 는 UUID 이고
+-- room.uid, sanctum_character.uid 는 숫자라서, 게이트웨이가 IAM 로그인 때 처음 보는 계정에
+-- 다음 번호를 주고 이후에는 같은 번호를 쓴다. iam_id 유니크라서 게이트웨이가 여러 대여도 계정당 한 행이다.
+CREATE TABLE IF NOT EXISTS iam_user (
+    uid        BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '게임에서 쓰는 유저 ID',
+    iam_id     CHAR(36)        NOT NULL COMMENT 'IAM 계정 ID (UUID)',
+    created_at DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (uid),
+    UNIQUE KEY uk_iam_user_iam_id (iam_id)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4;

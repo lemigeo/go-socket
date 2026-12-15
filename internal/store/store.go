@@ -73,6 +73,10 @@ type Rooms interface {
 	// It returns ErrRoomStarted for a playing room (nothing changes) and
 	// ErrRoomNotFound for an unknown or inactive one.
 	Disband(ctx context.Context, id uint64) error
+	// Finish closes a room whatever its state: status 0, no participants. The
+	// game server calls it when the room of a game is over. Closing a room
+	// that is closed already (or unknown) is not an error.
+	Finish(ctx context.Context, id uint64) error
 	// ListActive returns up to limit active rooms, oldest first.
 	ListActive(ctx context.Context, limit int) ([]Room, error)
 	Close() error
@@ -198,6 +202,16 @@ func (m *Memory) Disband(_ context.Context, id uint64) error {
 	}
 	r.Status, r.Participants = StatusInactive, 0
 	m.rooms[id] = r
+	return nil
+}
+
+func (m *Memory) Finish(_ context.Context, id uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r, ok := m.rooms[id]; ok && r.Status != StatusInactive {
+		r.Status, r.Participants = StatusInactive, 0
+		m.rooms[id] = r
+	}
 	return nil
 }
 

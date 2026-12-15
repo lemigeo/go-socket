@@ -15,7 +15,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"testing"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 )
@@ -107,4 +109,49 @@ func TestMySQLLeaveWaitingAndDisband(t *testing.T) {
 	}
 	defer s.Close()
 	leaveScenario(t, ctx, s, 424243)
+}
+
+func TestMySQLFinish(t *testing.T) {
+	dsn := os.Getenv("GOSOCKET_TEST_DSN")
+	if dsn == "" {
+		t.Skip("GOSOCKET_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	s, err := OpenMySQL(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	finishScenario(t, ctx, s, 424244)
+}
+
+// An IAM account keeps its number, and a second Resolve of the same account
+// from another connection does not make a second row.
+func TestMySQLUsers(t *testing.T) {
+	dsn := os.Getenv("GOSOCKET_TEST_DSN")
+	if dsn == "" {
+		t.Skip("GOSOCKET_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	s, err := OpenMySQL(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	iamID := "00000000-0000-4000-8000-" + strconv.FormatInt(time.Now().UnixNano()%1000000000000, 10)
+	for len(iamID) < 36 {
+		iamID += "0"
+	}
+	iamID = iamID[:36]
+	a, err := s.Resolve(ctx, iamID)
+	if err != nil || a == 0 {
+		t.Fatalf("resolve: %d %v", a, err)
+	}
+	if b, err := s.Resolve(ctx, iamID); err != nil || b != a {
+		t.Fatalf("resolve again: %d %v, want %d", b, err, a)
+	}
+	if id, ok, err := s.Lookup(ctx, a); err != nil || !ok || id != iamID {
+		t.Fatalf("lookup: %q %v %v", id, ok, err)
+	}
 }
