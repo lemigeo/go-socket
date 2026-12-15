@@ -168,7 +168,7 @@ func (l *Lobby) onConnect(ev event) {
 	l.byPlayer[playerID] = s
 	l.log.Debug("player connected", "player", playerID, "session", ev.session)
 	s.Send(pb.MsgWelcomeRes, &pb.WelcomeRes{PlayerId: playerID})
-	l.loc.SetUserLocation(playerID, registry.TypeLobby, l.cfg.Name)
+	l.loc.EnterLobby(playerID, l.cfg.Name)
 }
 
 func (l *Lobby) onDisconnect(ev event) {

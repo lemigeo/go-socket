@@ -1,4 +1,4 @@
-package game
+package gamehost
 
 import (
 	"errors"
@@ -17,7 +17,10 @@ type appError struct {
 
 func (e *appError) Error() string { return e.code.String() + ": " + e.msg }
 
-func fail(code pb.ErrorCode, msg string) error { return &appError{code: code, msg: msg} }
+// Fail makes an error that is shown to the client as an ERROR_RES with this
+// code and message. Game logic returns it from OnMessage for a request that
+// is not allowed; the message must be safe to show.
+func Fail(code pb.ErrorCode, msg string) error { return &appError{code: code, msg: msg} }
 
 // replyError turns a handler error into an ErrorRes for the client. Only
 // appError text reaches the client; anything unexpected is logged and

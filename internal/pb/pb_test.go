@@ -157,11 +157,11 @@ func TestMessageIDRanges(t *testing.T) {
 	if IsGameMsg(999) || !IsGameMsg(1000) {
 		t.Fatal("game range should start at 1000")
 	}
-	if IsRoomMsg(1099) || !IsRoomMsg(1100) || !IsRoomMsg(1199) || IsRoomMsg(1200) {
-		t.Fatal("room range should be 1100-1199")
+	if IsRoomMsg(1099) || !IsRoomMsg(1100) || !IsRoomMsg(1999) || IsRoomMsg(2000) {
+		t.Fatal("room range should be 1100-1999")
 	}
 	for id := range newMessage {
-		if id >= 1200 {
+		if id >= 1300 { // 1100-1199 is the sandbox game, 1200-1299 sanctum; the next games define their own messages
 			t.Errorf("%s = %d is outside every documented range", MsgName(id), id)
 		}
 	}

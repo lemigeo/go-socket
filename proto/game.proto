@@ -14,7 +14,8 @@
 // Message ID ranges:
 //       1 -  999  handled by the gateway (login, heartbeat, errors)
 //    1000 - 1099  handled by the lobby   (rooms)
-//    1100 - 1199  handled by a room      (gameplay)
+//    1100 - 1999  handled by a room      (gameplay; 100 IDs per game:
+//                                         1100-1199 sandbox, 1200-1299 sanctum)
 //
 // internal/pb/game.pb.go is generated from this file:
 //
@@ -33,6 +34,9 @@ enum MsgId {
   HEARTBEAT_REQ = 2;
   HEARTBEAT_RES = 3;
   LOGIN_RES     = 4;
+  TOKEN_UPDATE_REQ = 5;  // TokenUpdateReq: the client's new IAM access token
+  USER_INFO_REQ    = 6;  // no body: ask for your account and service access
+  USER_INFO_RES    = 7;  // UserInfoRes
   ERROR_RES     = 9;
 
   // Lobby
@@ -59,6 +63,18 @@ enum MsgId {
   PLAYER_JOINED_NOTI = 1111;
   PLAYER_LEFT_NOTI   = 1112;
   STATE_NOTI         = 1113;
+
+  // Room: sanctum (1200-1299)
+  SANCTUM_START_REQ   = 1200;  // no body: the creator starts before the wait is over
+  SANCTUM_PLACE_REQ   = 1201;  // Cell: choose the start cell
+  SANCTUM_ACT_REQ     = 1202;  // SanctumActReq: move one cell, then use a skill
+  SANCTUM_LEAVE_REQ   = 1203;  // no body: go back to the lobby (when allowed)
+  SANCTUM_ROOM_NOTI   = 1210;  // SanctumRoomNoti: phase, deadline, characters
+  SANCTUM_MAP_NOTI    = 1211;  // SanctumMapNoti: the generated map
+  SANCTUM_PLACED_RES  = 1212;  // Cell: your start cell as the server accepted it
+  SANCTUM_TURN_NOTI   = 1213;  // SanctumTurnNoti: whose turn it is
+  SANCTUM_ACT_NOTI    = 1214;  // SanctumActNoti: what the turn did
+  SANCTUM_END_NOTI    = 1215;  // SanctumEndNoti: result; the lobby move follows
 }
 
 enum ErrorCode {
@@ -81,6 +97,8 @@ enum ErrorCode {
   ERR_GAME_STARTED       = 17;
   ERR_NOT_ATTENDEE       = 18;
   ERR_NO_GAME_SERVER     = 19;
+  ERR_SERVICE_DENIED     = 20;  // IAM: no plan, role or seat for the game service (see message)
+  ERR_QUOTA_EXCEEDED     = 21;  // IAM: the plan's time quota is used up (see retry_after_seconds)
 }
 
 // ---- Gateway ----
@@ -93,6 +111,9 @@ message LoginReq {
   string token = 1;
   // The client's ephemeral X25519 public key (32 bytes), fresh per connection.
   bytes client_pub = 2;
+  // With IAM login: the organization to use the service under. Only needed
+  // when the account belongs to more than one.
+  string org_id = 3;
 }
 
 message LoginRes {
@@ -113,6 +134,25 @@ message ErrorRes {
   ErrorCode code = 1;
   string message = 2;
   uint32 request_id = 3; // msg_id of the request that failed, if any
+  // ERR_QUOTA_EXCEEDED: seconds until the service can be used again.
+  uint32 retry_after_seconds = 4;
+}
+
+message TokenUpdateReq {
+  string token = 1;
+}
+
+// The account behind the connection and whether it can use the game service
+// now, as IAM says it at the time of the request.
+message UserInfoRes {
+  string user_id = 1;    // IAM account ID (UUID)
+  string player_id = 2;  // the ID this server uses for the player
+  string email = 3;
+  bool allowed = 4;      // may use the game service now
+  string reason = 5;     // when not allowed: IAM's reason (no_seat, quota_exhausted, ...)
+  // Seconds of quota left now; -1 means no limit.
+  int64 hourly_remaining_seconds = 6;
+  int64 daily_remaining_seconds = 7;
 }
 
 // ---- Lobby ----
@@ -200,4 +240,129 @@ message PlayerEvent {
 message StateNoti {
   uint64 tick = 1;
   repeated PlayerState players = 2;
+}
+
+// ---- Room: sanctum ----
+//
+// An N x N board. Mountains cannot be entered, fences block the edge between
+// two cells. A character moves one cell and then must use a skill. Where the
+// characters stand is secret: it is told to the owner only. What everybody
+// sees is who was hit and the sanctums that have lit up.
+//
+// Cell coordinates start at 0; x grows to the right, y downwards.
+
+message Cell {
+  int32 x = 1;
+  int32 y = 2;
+}
+
+// A fence on the east edge of (x, y), or on its south edge when south is set.
+message SanctumFence {
+  int32 x = 1;
+  int32 y = 2;
+  bool south = 3;
+}
+
+enum SanctumPhase {
+  SANCTUM_PHASE_UNSPECIFIED = 0;
+  SANCTUM_WAITING = 1;  // waiting for the creator to start (or for the wait to end)
+  SANCTUM_PLACING = 2;  // the map is known, the characters choose their start cells
+  SANCTUM_PLAYING = 3;
+  SANCTUM_ENDED   = 4;
+}
+
+enum SanctumSkill {
+  SANCTUM_SKILL_NONE = 0;
+  SANCTUM_STRIKE     = 1;  // the 8 cells around; basic attack; every 2 turns
+  SANCTUM_DIAGONAL   = 2;  // the four diagonals to the edge of the map; every 4 turns
+  SANCTUM_SMITE      = 3;  // one chosen cell, strong; every 5 turns
+}
+
+enum SanctumEndReason {
+  SANCTUM_END_UNSPECIFIED        = 0;
+  SANCTUM_END_LAST_STANDING      = 1;  // one character is left
+  SANCTUM_END_TIME_UP            = 2;
+  SANCTUM_END_ABANDONED          = 3;  // everybody left
+  SANCTUM_END_NOT_ENOUGH_PLAYERS = 4;  // the game could not start
+}
+
+message SanctumCharacter {
+  string player_id = 1;
+  string nickname = 2;
+  int32 health = 3;
+  int32 max_health = 4;
+  bool alive = 5;
+  int32 luck = 6;  // critical hit chance in 1/1000; only told to its owner
+}
+
+message SanctumRoomNoti {
+  SanctumPhase phase = 1;
+  int64 remaining_ms = 2;  // until the phase ends by itself
+  string owner = 3;        // may start the game
+  int32 min_players = 4;
+  int32 max_players = 5;
+  repeated SanctumCharacter characters = 6;  // in turn order once the game has started
+}
+
+message SanctumMapNoti {
+  int32 size = 1;
+  repeated Cell mountains = 2;
+  repeated SanctumFence fences = 3;
+  repeated Cell sanctums = 4;
+  int64 map_id = 5;        // 0 when the map could not be stored
+  int64 remaining_ms = 6;  // to choose the start cell
+}
+
+// move is the cell to end on: the current cell (stay) or one of its four
+// neighbours. target is the cell of SANCTUM_SMITE and is ignored by the others.
+message SanctumActReq {
+  Cell move = 1;
+  SanctumSkill skill = 2;
+  Cell target = 3;
+}
+
+message SanctumSkillState {
+  SanctumSkill skill = 1;
+  int32 cooldown = 2;  // turns of the owner that have to pass before it can be used
+}
+
+message SanctumTurnNoti {
+  int32 turn = 1;  // counts every turn of every character, from 1
+  string player_id = 2;
+  int64 remaining_ms = 3;
+  repeated SanctumSkillState skills = 4;  // of that character
+}
+
+message SanctumHit {
+  string player_id = 1;
+  int32 damage = 2;
+  bool critical = 3;
+  float multiplier = 4;  // 1, 1.5 or 2
+  int32 health = 5;      // left
+  bool dead = 6;
+}
+
+message SanctumActNoti {
+  int32 turn = 1;
+  string player_id = 2;
+  SanctumSkill skill = 3;
+  bool skipped = 4;  // the turn ran out without an action
+  repeated SanctumHit hits = 5;
+  repeated Cell lit_sanctums = 6;  // every sanctum that is lit now
+  Cell position = 7;               // only in the copy sent to the actor
+}
+
+message SanctumResult {
+  string player_id = 1;
+  string nickname = 2;
+  int32 health = 3;
+  bool alive = 4;
+  bool winner = 5;   // alive with the most health
+  int64 reward = 6;  // game money given for this game
+  int64 money = 7;   // game money after it
+}
+
+message SanctumEndNoti {
+  SanctumEndReason reason = 1;
+  repeated SanctumResult results = 2;
 }

@@ -9,16 +9,23 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
-	"github.com/lemigeo/go-socket/internal/game"
+	_ "github.com/go-sql-driver/mysql" // registers the "mysql" driver for the stores
+	"github.com/lemigeo/go-socket/games"
+	"github.com/lemigeo/go-socket/games/sanctum"
+	"github.com/lemigeo/go-socket/internal/gamehost"
 	"github.com/lemigeo/go-socket/internal/redis"
 	"github.com/lemigeo/go-socket/internal/registry"
+	"github.com/lemigeo/go-socket/internal/store"
 )
 
 func main() {
 	var (
+		gameName = flag.String("game", "sandbox", "the game this server runs: "+strings.Join(games.Names(), ", "))
 		listen   = flag.String("listen", ":9000", "internal address gateways connect to")
 		tick     = flag.Int("tick", 20, "room simulation ticks per second")
 		maxRoom  = flag.Int("max-room-players", 8, "upper bound for room capacity")
@@ -29,7 +36,14 @@ func main() {
 		redisPw  = flag.String("redis-password", os.Getenv("REDIS_PASSWORD"), "Redis password (default: $REDIS_PASSWORD)")
 		redisDB  = flag.Int("redis-db", envInt("REDIS_DB"), "Redis database number (default: $REDIS_DB)")
 		reserve  = flag.Duration("reserve-ttl", 30*time.Second, "how long an attendee may take to enter a room created for a game start")
-		debug    = flag.Bool("debug", false, "verbose logging")
+		dsn      = flag.String("dsn", os.Getenv("GAME_DSN"), "MySQL DSN of the database the games keep their data in: sanctum's characters, maps and logs, and the lobby's room table, whose rooms are closed when their game is over (default: $GAME_DSN; empty: kept in this process only, for development)")
+
+		sWait  = flag.Duration("sanctum-wait", 30*time.Second, "sanctum: how long a room waits for its creator to start the game")
+		sPlace = flag.Duration("sanctum-place", 20*time.Second, "sanctum: time to choose the start cells")
+		sTurn  = flag.Duration("sanctum-turn", 10*time.Second, "sanctum: one character's turn")
+		sGame  = flag.Duration("sanctum-time", 3*time.Minute, "sanctum: how long a game is played")
+		sMoney = flag.Int64("sanctum-reward", 100, "sanctum: game money for every character that is alive at the end; 0 gives none")
+		debug  = flag.Bool("debug", false, "verbose logging")
 	)
 	flag.Parse()
 
@@ -56,12 +70,89 @@ func main() {
 		log.Warn("no -redis / $REDIS_ADDR: this server is not registered anywhere")
 	}
 
-	srv := game.NewServer(game.Config{
+	// Database work (the games' stores, closing the lobby's rooms) runs on one
+	// worker, in the order it was queued, so a game's rewards are written
+	// before its room is closed.
+	worker := store.NewWorker(4096, log)
+	run := func(job func(ctx context.Context)) {
+		if !worker.Submit(job) {
+			log.Warn("database queue full: running a job on its own goroutine")
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				job(ctx)
+			}()
+		}
+	}
+	var (
+		sanctumStore sanctum.Store // nil selects the in-memory store
+		rooms        store.Rooms   // nil: closed rooms are not written anywhere
+	)
+	if *dsn != "" {
+		ss, err := sanctum.OpenMySQL(ctx, *dsn)
+		if err != nil {
+			log.Error("cannot open database", "err", err)
+			os.Exit(1)
+		}
+		defer ss.Close()
+		rs, err := store.OpenMySQL(ctx, *dsn)
+		if err != nil {
+			log.Error("cannot open database", "err", err)
+			os.Exit(1)
+		}
+		defer rs.Close()
+		sanctumStore, rooms = ss, rs
+		log.Info("game store: MySQL")
+	} else {
+		log.Warn("no -dsn / $GAME_DSN: characters, maps and logs are kept in this process only, and rooms of the lobby's table are not closed when a game is over")
+	}
+
+	sanctumCfg := sanctum.Config{
+		Store:     sanctumStore,
+		Run:       run,
+		WaitTime:  *sWait,
+		PlaceTime: *sPlace,
+		TurnTime:  *sTurn,
+		GameTime:  *sGame,
+		Reward:    *sMoney,
+	}
+	if err := sanctumCfg.Validate(); err != nil {
+		log.Error("bad sanctum settings", "err", err)
+		os.Exit(2)
+	}
+	g, ok := games.New(*gameName, games.Options{Sanctum: sanctumCfg})
+	if !ok {
+		log.Error("unknown game", "game", *gameName, "games", games.Names())
+		os.Exit(1)
+	}
+
+	var workerDone sync.WaitGroup
+	workerDone.Add(1)
+	go func() { defer workerDone.Done(); worker.Run(ctx) }()
+
+	var onRoomClose func(roomID string)
+	if rooms != nil {
+		onRoomClose = func(roomID string) {
+			id, err := strconv.ParseUint(roomID, 10, 64)
+			if err != nil {
+				return
+			}
+			run(func(ctx context.Context) {
+				if err := rooms.Finish(ctx, id); err != nil {
+					log.Error("cannot close the room in the database", "room", roomID, "err", err)
+				}
+			})
+		}
+	}
+
+	srv := gamehost.NewServer(gamehost.Config{
+		Game:           g,
 		ListenAddr:     *listen,
 		TickRate:       *tick,
 		MaxRoomPlayers: *maxRoom,
 		MaxRooms:       *maxRooms,
 		ReserveTTL:     *reserve,
+		OnRoomClose:    onRoomClose,
 		Name:           *name,
 		AdvertiseIP:    *ip,
 		Registry:       reg,
@@ -75,6 +166,7 @@ func main() {
 		log.Error("server stopped", "err", err)
 		os.Exit(1)
 	}
+	workerDone.Wait() // the queued database jobs are written before the process ends
 	log.Info("shut down")
 }
 

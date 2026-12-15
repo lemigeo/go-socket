@@ -1,6 +1,43 @@
+# 빌드 결과
 bin/
+/gateway
+/gameserver
+/lobbyserver
+/testclient
+*.exe
+
+# 디버거(VS Code Go, dlv)가 만드는 실행 파일
+__debug_bin*
+
+# 테스트·프로파일 결과
+*.test
+*.out
+*.prof
+*.pprof
+coverage.*
+
+# 로그
 *.log
+
+# 환경변수 (템플릿 .env.example 만 git 에 올린다)
 .env
+.env.*
+!.env.example
+
+# 인증서·키 (게이트웨이 -ws-cert/-ws-key 등)
+*.pem
+*.key
+*.crt
+
+# Go 작업 영역 설정 (로컬 전용)
+go.work
+go.work.sum
+
+# Claude 작업 메모 (개인 확인용 내용이라 git 에 올리지 않는다)
+CLAUDE.md
+.claude/
+
+# 에디터·OS
 .DS_Store
 .idea/
 .vscode/

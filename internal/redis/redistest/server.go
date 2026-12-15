@@ -219,6 +219,23 @@ func (s *Server) exec(cmd string, a []string) string {
 			delete(s.sets, a[0]) // like Redis, an empty set does not exist
 		}
 		return ":" + strconv.Itoa(n) + "\r\n"
+	case "HDEL":
+		if len(a) < 2 {
+			return "-ERR wrong number of arguments for 'hdel' command\r\n"
+		}
+		n := 0
+		if h := s.hashes[a[0]]; h != nil {
+			for _, f := range a[1:] {
+				if _, ok := h[f]; ok {
+					delete(h, f)
+					n++
+				}
+			}
+			if len(h) == 0 {
+				delete(s.hashes, a[0])
+			}
+		}
+		return ":" + strconv.Itoa(n) + "\r\n"
 	case "HGET":
 		if len(a) != 2 {
 			return "-ERR wrong number of arguments for 'hget' command\r\n"

@@ -287,3 +287,51 @@ func TestMemoryStartHappensOnce(t *testing.T) {
 		t.Fatalf("%d starts succeeded", wins)
 	}
 }
+
+// finishScenario is shared by the in-memory and the MySQL store: Finish closes
+// a waiting and a playing room, and closing twice (or an unknown room) is fine.
+func finishScenario(t *testing.T, ctx context.Context, s Rooms, uid uint64) {
+	t.Helper()
+	waiting, err := s.Create(ctx, "w", uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	playing, err := s.Create(ctx, "p", uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Start(ctx, playing, uid); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uint64{waiting, playing, playing, 987654321} {
+		if err := s.Finish(ctx, id); err != nil {
+			t.Fatalf("Finish(%d): %v", id, err)
+		}
+	}
+	for _, id := range []uint64{waiting, playing} {
+		if _, err := s.Join(ctx, id, 8); !errors.Is(err, ErrRoomNotFound) {
+			t.Fatalf("room %d is still open after Finish: %v", id, err)
+		}
+	}
+}
+
+func TestMemoryFinishClosesAnyRoom(t *testing.T) {
+	finishScenario(t, context.Background(), NewMemory(), 7)
+}
+
+func TestMemoryUsersKeepTheirNumber(t *testing.T) {
+	u := NewMemoryUsers()
+	ctx := context.Background()
+	a, _ := u.Resolve(ctx, "aaaa")
+	b, _ := u.Resolve(ctx, "bbbb")
+	again, _ := u.Resolve(ctx, "aaaa")
+	if a == 0 || a == b || again != a {
+		t.Fatalf("a=%d b=%d again=%d", a, b, again)
+	}
+	if id, ok, _ := u.Lookup(ctx, b); !ok || id != "bbbb" {
+		t.Fatalf("lookup b: %q %v", id, ok)
+	}
+	if _, ok, _ := u.Lookup(ctx, 99); ok {
+		t.Fatal("unknown uid found")
+	}
+}

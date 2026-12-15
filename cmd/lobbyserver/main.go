@@ -24,6 +24,7 @@ import (
 
 func main() {
 	var (
+		gameName = flag.String("game", "", "the game of this lobby's rooms: only game servers running it are asked for rooms (default: any game server). Run one lobby, with its own room table, per game")
 		listen   = flag.String("listen", ":9100", "internal address gateways connect to")
 		dsn      = flag.String("dsn", os.Getenv("LOBBY_DSN"), "MySQL DSN, e.g. user:pass@tcp(127.0.0.1:4406)/go_socket (default: $LOBBY_DSN; empty: a private in-memory room list, for development only)")
 		maxRoom  = flag.Int("max-room-players", 8, "capacity of every room")
@@ -76,6 +77,7 @@ func main() {
 	srv := lobby.NewServer(lobby.Config{
 		ListenAddr:     *listen,
 		Name:           *name,
+		Game:           *gameName,
 		MaxRoomPlayers: *maxRoom,
 		ListLimit:      *listMax,
 		Rooms:          rooms,

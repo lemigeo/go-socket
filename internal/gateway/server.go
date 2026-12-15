@@ -10,7 +10,7 @@
 // the client to move; the client then sends ENTER_GAME_REQ, and the gateway
 // finds the game server in Redis (the player's location there was set by the
 // lobby), attaches the session to it and from then on sends the room messages
-// (1100-1199) there. The game server decides whether the player may enter. A
+// (1100-1999) there. The game server decides whether the player may enter. A
 // client that leaves, or is turned away, is back in the lobby.
 // A successful login also performs the key exchange: from the packet after
 // LOGIN_RES on, everything between client and gateway is encrypted (package
@@ -19,9 +19,11 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,14 +34,29 @@ import (
 	"github.com/lemigeo/go-socket/internal/registry"
 	"github.com/lemigeo/go-socket/internal/router"
 	"github.com/lemigeo/go-socket/internal/secure"
+	"github.com/lemigeo/go-socket/internal/wsconn"
 )
 
 // Config configures the gateway. Zero values select defaults, except Auth and
 // LobbyAddr which are required.
 type Config struct {
 	ListenAddr string // public address for clients
-	LobbyAddr  string // lobby server address
-	Auth       Authenticator
+	// WSAddr, when set, also accepts browsers: a WebSocket listener whose
+	// connections carry the same packets as TCP (see package wsconn). The
+	// handshake is at path /ws. Empty: TCP only.
+	WSAddr string
+	// WSOrigins lists the Origin values browsers may connect from ("*" allows
+	// any). Empty: only pages served from the gateway's own host.
+	WSOrigins []string
+	// WSCertFile and WSKeyFile make the WebSocket listener speak TLS (wss).
+	// Leave them empty behind a load balancer that terminates TLS.
+	WSCertFile, WSKeyFile string
+	LobbyAddr             string // lobby server address
+	// Auth verifies LoginReq.token. Not needed when IAM is set.
+	Auth Authenticator
+	// IAM, when set, replaces Auth: players log in with their IAM access
+	// token, and entering a game is charged to their plan. See type IAM.
+	IAM *IAM
 	// Registry is where the gateway finds the game server of a player (and
 	// that server's address). Defaults to a private in-memory registry, in
 	// which no game server is ever found.
@@ -95,12 +112,18 @@ func (c *Config) setDefaults() {
 
 // Server is the gateway.
 type Server struct {
-	cfg    Config
-	log    *slog.Logger
-	ln     net.Listener
-	lobby  *backend
-	routes *router.Router[*client]
-	ctx    context.Context // set by Serve; the game links stop with it
+	cfg  Config
+	log  *slog.Logger
+	ln   net.Listener
+	wsln net.Listener
+
+	// stopMu guards stopping. Connections also arrive on the WebSocket
+	// listener's goroutines, so accept must not add to wg once Serve waits.
+	stopMu   sync.Mutex
+	stopping bool
+	lobby    *backend
+	routes   *router.Router[*client]
+	ctx      context.Context // set by Serve; the game links stop with it
 
 	nextID atomic.Uint64
 
@@ -135,6 +158,8 @@ func New(cfg Config) *Server {
 	s.routes.Use(requireLogin)
 	s.routes.Handle(pb.MsgLoginReq, router.Typed(s.handleLogin))
 	s.routes.Handle(pb.MsgHeartbeatReq, router.Typed(s.handleHeartbeat))
+	s.routes.Handle(pb.MsgTokenUpdateReq, router.Typed(s.handleTokenUpdate))
+	s.routes.Handle(pb.MsgUserInfoReq, router.NoPayload(s.handleUserInfo))
 	s.routes.Fallback(s.forward)
 	return s
 }
@@ -153,9 +178,17 @@ func (s *Server) handleLogin(c *client, req *pb.LoginReq) error {
 	if c.loggedIn {
 		return failFatal(pb.ErrAlreadyLoggedIn, "already logged in")
 	}
-	playerID, err := s.cfg.Auth.Authenticate(req.Token)
-	if err != nil {
-		return failFatal(pb.ErrUnauthorized, "authentication failed")
+	var playerID string
+	if s.cfg.IAM != nil {
+		var err error
+		if playerID, err = s.iamLogin(c, req); err != nil {
+			return err
+		}
+	} else {
+		var err error
+		if playerID, err = s.cfg.Auth.Authenticate(req.Token); err != nil {
+			return failFatal(pb.ErrUnauthorized, "authentication failed")
+		}
 	}
 
 	// Key exchange. The token has been accepted, so now the connection gets
@@ -209,6 +242,13 @@ func (s *Server) forward(c *client, m router.Msg) error {
 		}
 		return nil
 	}
+	switch m.ID {
+	case pb.MsgCreateRoomReq, pb.MsgJoinRoomReq, pb.MsgStartGameReq:
+		// Everything that leads into a game asks IAM first (see requireQuota).
+		if err := s.requireQuota(c); err != nil {
+			return err
+		}
+	}
 	// Lobby messages, and room messages from a client that is not in a game
 	// (the lobby answers those with NOT_IN_ROOM).
 	if !s.lobby.send(link.Frame{Kind: link.KindData, Session: c.id, MsgID: m.ID, Payload: m.Payload}) {
@@ -226,6 +266,7 @@ func (s *Server) leaveRoom(c *client) error {
 	if game == nil {
 		return nil
 	}
+	c.takeUsage() // the player chose to go: what they used stays charged
 	game.send(link.Frame{Kind: link.KindLeave, Session: c.id})
 	if !s.lobby.send(link.Frame{Kind: link.KindLeave, Session: c.id}) {
 		return failFatal(pb.ErrServerUnavailable, "lobby server unavailable")
@@ -256,13 +297,40 @@ func (s *Server) enterGame(c *client) error {
 		_ = s.cfg.Registry.ReturnToLobby(ctx, c.playerID)
 		return fail(pb.ErrServerUnavailable, "game server unavailable")
 	}
+	// Entering the game server is what uses the service, so the plan's quota
+	// is charged here (not at login), unless this is the room the player was
+	// charged for already: a player who lost the connection and comes back to
+	// the same room pays nothing again. When IAM says the plan does not allow
+	// it, the player goes back to the lobby; a token that expired or an IAM
+	// that cannot be reached leaves the player waiting to ask again.
+	var usage int64
+	if loc.Room == "" || loc.Paid != loc.Room {
+		var err error
+		if usage, err = s.charge(c); err != nil {
+			s.refuseEntry(c, err)
+			return err
+		}
+	}
 	if !c.attach(b) {
+		s.refund(c, usage, "enter_failed")
 		return nil // the connection ended meanwhile
+	}
+	// Kept until the game server lets the player go: if it turns them away or
+	// ends the game before it began, the charge is given back (dispatchGame).
+	c.setUsage(usage)
+	// Recorded before the game server can answer: a turn-away resets the
+	// player's place in Redis, which must not be undone by this write.
+	if usage != 0 && loc.Room != "" {
+		if err := s.cfg.Registry.SetUserPaid(ctx, c.playerID, loc.Room); err != nil {
+			s.log.Warn("cannot record the charge", "player", c.playerID, "room", loc.Room, "err", err)
+		}
 	}
 	en := link.Enter{PlayerID: c.playerID}
 	if !b.send(link.Frame{Kind: link.KindEnter, Session: c.id, Payload: en.Marshal()}) {
 		c.detachFrom(b)
+		c.takeUsage()
 		_ = s.cfg.Registry.ReturnToLobby(ctx, c.playerID)
+		s.refund(c, usage, "enter_failed")
 		return fail(pb.ErrServerUnavailable, "game server unavailable")
 	}
 	return nil
@@ -280,6 +348,55 @@ func (s *Server) Listen() error {
 
 func (s *Server) Addr() net.Addr { return s.ln.Addr() }
 
+// ListenWS binds the WebSocket listener when Config.WSAddr is set.
+func (s *Server) ListenWS() error {
+	if s.cfg.WSAddr == "" {
+		return nil
+	}
+	ln, err := net.Listen("tcp", s.cfg.WSAddr)
+	if err != nil {
+		return err
+	}
+	s.wsln = ln
+	return nil
+}
+
+// WSAddr returns the address of the WebSocket listener, or nil.
+func (s *Server) WSAddr() net.Addr {
+	if s.wsln == nil {
+		return nil
+	}
+	return s.wsln.Addr()
+}
+
+// serveWS runs the WebSocket listener until ctx is cancelled.
+func (s *Server) serveWS(ctx context.Context) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := wsconn.Upgrade(w, r, s.cfg.WSOrigins)
+		if err != nil {
+			s.log.Debug("websocket upgrade refused", "remote", r.RemoteAddr, "err", err)
+			return
+		}
+		s.accept(conn)
+	})
+	hs := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ErrorLog: slog.NewLogLogger(s.log.Handler(), slog.LevelDebug)}
+	go func() {
+		<-ctx.Done()
+		hs.Close() // hijacked connections are not tracked; closeAllClients ends them
+	}()
+	s.log.Info("gateway websocket listening", "addr", s.wsln.Addr().String(), "tls", s.cfg.WSCertFile != "")
+	var err error
+	if s.cfg.WSCertFile != "" {
+		err = hs.ServeTLS(s.wsln, s.cfg.WSCertFile, s.cfg.WSKeyFile)
+	} else {
+		err = hs.Serve(s.wsln)
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
+		s.log.Error("websocket listener stopped", "err", err)
+	}
+}
+
 // BackendUp reports whether the link to the lobby server is established.
 func (s *Server) BackendUp() bool { return s.lobby.up() }
 
@@ -295,6 +412,9 @@ func (s *Server) GameUp(name string) bool {
 func (s *Server) Serve(ctx context.Context) error {
 	s.ctx = ctx
 	go s.lobby.run(ctx)
+	if s.wsln != nil {
+		go s.serveWS(ctx)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -306,6 +426,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
+				s.stopMu.Lock()
+				s.stopping = true
+				s.stopMu.Unlock()
 				s.closeAllClients()
 				s.wg.Wait() // every connection is bounded by closeGrace
 				return nil
@@ -326,6 +449,15 @@ func (s *Server) accept(conn net.Conn) {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
+	s.stopMu.Lock()
+	if s.stopping {
+		s.stopMu.Unlock()
+		conn.Close()
+		return
+	}
+	// wg.Add happens under stopMu, before Serve can start waiting.
+	s.wg.Add(1)
+	s.stopMu.Unlock()
 	switch {
 	case !s.lobby.up():
 		s.reject(conn, pb.ErrServerUnavailable, "lobby server unavailable")
@@ -337,7 +469,6 @@ func (s *Server) accept(conn net.Conn) {
 
 	c := newClient(s, conn, s.nextID.Add(1))
 	s.register(c)
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		s.log.Debug("client connected", "session", c.id, "remote", conn.RemoteAddr().String())
@@ -347,8 +478,8 @@ func (s *Server) accept(conn net.Conn) {
 }
 
 // reject tells a connection why it is not accepted, best effort, and closes it.
+// The caller has done wg.Add(1) for it.
 func (s *Server) reject(conn net.Conn, code pb.ErrorCode, msg string) {
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer conn.Close()
@@ -391,8 +522,14 @@ func (s *Server) dispatchGame(b *backend) func(link.Frame) {
 		case link.KindData:
 			c.enqueue(f.MsgID, f.Payload)
 		case link.KindLeave:
-			// The game server turned the player away: back to the lobby.
+			// The game server turned the player away or ended the game: back
+			// to the lobby. When the player got nothing for it, the charge is
+			// given back; the call to IAM must not hold up this link, which
+			// every player of the game server shares.
 			c.detachFrom(b)
+			if usage := c.takeUsage(); usage != 0 && s.cfg.IAM != nil && len(f.Payload) > 0 && f.Payload[0] == link.LeaveUnserved {
+				go s.refund(c, usage, "game_not_served")
+			}
 		case link.KindDisconnect:
 			c.closeWith(nil)
 		}

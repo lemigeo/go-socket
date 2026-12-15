@@ -119,7 +119,7 @@ func (l *Lobby) collect(s *Session, room store.Room) {
 			l.startFailed(s, room.ID, true, pb.ErrInternal, "cannot start the game")
 			return
 		}
-		cands := pickGameServers(servers)
+		cands := pickGameServers(servers, l.cfg.Game)
 		if len(cands) == 0 {
 			l.startFailed(s, room.ID, true, pb.ErrNoGameServer, "no game server available")
 			return
@@ -131,12 +131,16 @@ func (l *Lobby) collect(s *Session, room store.Room) {
 	}
 }
 
-// pickGameServers returns the servers that can host another room, the one
-// with the fewest rooms first (ties by name, so the order is stable).
-func pickGameServers(servers []registry.ServerInfo) []registry.ServerInfo {
+// pickGameServers returns the servers that can host another room of the game,
+// the one with the fewest rooms first (ties by name, so the order is stable).
+// An empty game accepts every server.
+func pickGameServers(servers []registry.ServerInfo, game string) []registry.ServerInfo {
 	out := make([]registry.ServerInfo, 0, len(servers))
 	for _, sv := range servers {
 		if sv.IP == "" || sv.Port <= 0 || sv.Rooms >= sv.MaxRooms {
+			continue
+		}
+		if game != "" && sv.Game != game {
 			continue
 		}
 		out = append(out, sv)
@@ -161,6 +165,7 @@ func (l *Lobby) create(s *Session, room store.Room, members []string, cands []re
 	req := link.CreateRoom{
 		RoomID:     strconv.FormatUint(room.ID, 10),
 		RoomName:   room.Name,
+		Owner:      s.PlayerID,
 		MaxPlayers: uint16(l.cfg.MaxRoomPlayers),
 		Attendees:  members,
 	}
@@ -169,6 +174,7 @@ func (l *Lobby) create(s *Session, room store.Room, members []string, cands []re
 		var chosen *registry.ServerInfo
 		for i := range cands {
 			addr := net.JoinHostPort(cands[i].IP, strconv.Itoa(cands[i].Port))
+			req.Game = cands[i].Game // the game of the lobby, or whatever the server runs
 			status, err := link.RequestCreateRoom(l.ctx, addr, req, l.cfg.GameTimeout)
 			if err == nil && status == link.CreateOK {
 				chosen = &cands[i]
@@ -211,7 +217,7 @@ func (l *Lobby) move(s *Session, room store.Room, attendees []string, game regis
 			if err != nil || !known {
 				continue // disconnected: do not bring its record back
 			}
-			if err := reg.SetUserLocation(ctx, p, registry.TypeGame, game.Name); err != nil {
+			if err := reg.SetUserGame(ctx, p, game.Name, strconv.FormatUint(room.ID, 10)); err != nil {
 				l.log.Error("moving a player failed", "player", p, "err", err)
 				continue
 			}
