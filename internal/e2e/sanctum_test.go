@@ -27,7 +27,7 @@ func TestSanctumGameFromLobbyToLobby(t *testing.T) {
 	}
 	var st atomic.Pointer[stack]
 	s := startStackWith(t, gateway.Config{}, func(c *gamehost.Config) {
-		c.Game = sanctum.New(sanctum.Config{Store: mem, WaitTime: 10 * time.Second, PlaceTime: 5 * time.Second, TurnTime: 5 * time.Second, GameTime: time.Minute, Seed: 5})
+		c.Game = sanctum.New(sanctum.Config{Store: mem, WaitTime: 10 * time.Second, PlaceTime: 5 * time.Second, TurnTime: 5 * time.Second, GameTime: time.Minute, Reward: 100, Seed: 5})
 		c.OnRoomClose = func(roomID string) {
 			if s := st.Load(); s != nil {
 				n, _ := strconv.ParseUint(roomID, 10, 64)

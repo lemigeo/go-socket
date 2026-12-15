@@ -2,6 +2,7 @@ package sanctum
 
 import (
 	"context"
+	"fmt"
 	"hash/fnv"
 	"math/rand"
 	"time"
@@ -28,7 +29,7 @@ type Config struct {
 	TurnTime  time.Duration // one character's turn (10s)
 	GameTime  time.Duration // the game ends after this much play (3m)
 
-	Reward    int64 // game money for every character that is alive at the end (100)
+	Reward    int64 // game money for every character that is alive at the end; 0 gives none, below 0 is refused by Validate (the default of 100 belongs to the command's flag)
 	MaxHealth int   // health of a new character (100)
 	// A new character gets a random luck from LuckMin to LuckMax, in 1/1000
 	// (the chance of a critical hit). It is rolled once, when the character is
@@ -37,6 +38,16 @@ type Config struct {
 
 	// Seed makes the random choices of the rooms repeatable; 0 seeds every room differently.
 	Seed int64
+}
+
+// Validate reports a setting that cannot be used. Reward is added to the
+// characters' money, which the database keeps unsigned: a negative reward
+// would make the write that saves the whole game fail.
+func (c Config) Validate() error {
+	if c.Reward < 0 {
+		return fmt.Errorf("sanctum: reward must not be negative (got %d)", c.Reward)
+	}
+	return nil
 }
 
 func (c *Config) setDefaults() {
@@ -63,9 +74,6 @@ func (c *Config) setDefaults() {
 	}
 	if c.GameTime <= 0 {
 		c.GameTime = 3 * time.Minute
-	}
-	if c.Reward == 0 {
-		c.Reward = 100
 	}
 	if c.MaxHealth <= 0 {
 		c.MaxHealth = 100

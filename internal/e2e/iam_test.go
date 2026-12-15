@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lemigeo/go-socket/games/sanctum"
 	"github.com/lemigeo/go-socket/internal/gamehost"
 	"github.com/lemigeo/go-socket/internal/gateway"
 	"github.com/lemigeo/go-socket/internal/iam"
@@ -22,12 +24,13 @@ import (
 type fakeIAM struct {
 	srv *httptest.Server
 
-	mu       sync.Mutex
-	tokens   map[string]string // access token -> account ID
-	accounts map[string]*fakeAccount
-	nextUsed int64
-	charged  []fakeCharge
-	refunded []int64
+	mu          sync.Mutex
+	tokens      map[string]string // access token -> account ID
+	accounts    map[string]*fakeAccount
+	nextUsed    int64
+	charged     []fakeCharge
+	refunded    []int64
+	quotaChecks int // access checks that asked about a game's cost (?seconds=)
 }
 
 type fakeAccount struct {
@@ -85,6 +88,9 @@ func (f *fakeIAM) serve(w http.ResponseWriter, r *http.Request) {
 			res["reason"] = acc.reason
 		}
 		// With ?seconds= the quota is checked too, like consuming would.
+		if r.URL.Query().Get("seconds") != "" {
+			f.quotaChecks++
+		}
 		if r.URL.Query().Get("seconds") != "" && acc.reason == "" && acc.retry > 0 {
 			res["allowed"], res["reason"], res["retryAfterSeconds"] = false, "quota_exceeded", acc.retry
 		}
@@ -116,10 +122,14 @@ func (f *fakeIAM) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func iamStack(t *testing.T, f *fakeIAM) *stack {
+// iamStack starts the stack with the gateway's reuse of quota checks turned off,
+// so a test can change the plan between two requests.
+func iamStack(t *testing.T, f *fakeIAM) *stack { return iamStackTTL(t, f, -1) }
+
+func iamStackTTL(t *testing.T, f *fakeIAM, ttl time.Duration) *stack {
 	users := store.NewMemoryUsers()
 	return startStackWith(t, gateway.Config{IAM: &gateway.IAM{
-		Client: &iam.Client{BaseURL: f.srv.URL}, Users: users, UsageSeconds: 180,
+		Client: &iam.Client{BaseURL: f.srv.URL}, Users: users, UsageSeconds: 180, QuotaCacheTTL: ttl,
 	}}, func(*gamehost.Config) {})
 }
 
@@ -375,4 +385,90 @@ func TestIAMQuotaBlocksRoomsAndStarts(t *testing.T) {
 	alice.send(pb.MsgStartGameReq, nil)
 	alice.expect(pb.MsgMoveToRoomNoti)
 	bob.expect(pb.MsgMoveToRoomNoti)
+}
+
+// A game server that turns the player away after they were charged gives the
+// charge back: the player only paid for a game they never got into.
+func TestIAMTurnedAwayEntryIsRefunded(t *testing.T) {
+	f := newFakeIAM(t)
+	f.add(aliceID, "alice@example.com", "tok-alice")
+	s := iamStack(t, f)
+	alice := s.dial(t)
+	alice.login("tok-alice")
+
+	// Redis says the game is on game-1, but that server holds no room for her.
+	if err := s.reg.SetUserGame(context.Background(), "1", "game-1", "999"); err != nil {
+		t.Fatal(err)
+	}
+	alice.send(pb.MsgEnterGameReq, nil)
+	alice.expect(pb.MsgMoveToLobbyNoti)
+	waitFor(t, "the charge to be given back", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.refunded) == 1
+	})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.charged) != 1 || f.refunded[0] != 1 {
+		t.Fatalf("charges %+v, refunds %v", f.charged, f.refunded)
+	}
+}
+
+// Creating, joining and starting ask IAM about the plan, but a client that
+// sends them in a row does not make the gateway call IAM every time.
+func TestIAMQuotaCheckIsReusedForAMoment(t *testing.T) {
+	f := newFakeIAM(t)
+	f.add(aliceID, "alice@example.com", "tok-alice")
+	s := iamStackTTL(t, f, 0) // the default
+	alice := s.dial(t)
+	alice.login("tok-alice")
+
+	for i := 0; i < 5; i++ {
+		alice.send(pb.MsgJoinRoomReq, &pb.JoinRoomReq{RoomId: "nowhere"})
+	}
+	for i := 0; i < 5; i++ {
+		alice.expectError(pb.ErrRoomNotFound)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.quotaChecks != 1 {
+		t.Fatalf("IAM was asked %d times for 5 requests", f.quotaChecks)
+	}
+}
+
+// A sanctum game that ends before it began, because the other player never
+// came, costs the player who did come nothing.
+func TestIAMGameThatNeverBeganIsRefunded(t *testing.T) {
+	f := newFakeIAM(t)
+	f.add(aliceID, "alice@example.com", "tok-alice")
+	f.add(bobID, "bob@example.com", "tok-bob")
+	s := startStackWith(t, gateway.Config{IAM: &gateway.IAM{
+		Client: &iam.Client{BaseURL: f.srv.URL}, Users: store.NewMemoryUsers(), UsageSeconds: 180, QuotaCacheTTL: -1,
+	}}, func(c *gamehost.Config) {
+		c.Game = sanctum.New(sanctum.Config{WaitTime: time.Second, PlaceTime: time.Second, TurnTime: time.Second, GameTime: time.Minute, Reward: 100})
+	})
+	alice, bob := s.dial(t), s.dial(t)
+	alice.login("tok-alice")
+	bob.login("tok-bob")
+
+	id := alice.createRoom("arena")
+	bob.joinRoom(id)
+	alice.send(pb.MsgStartGameReq, nil)
+	alice.expect(pb.MsgMoveToRoomNoti)
+	bob.expect(pb.MsgMoveToRoomNoti)
+	alice.enterGame() // bob stays away: one character is not a game
+
+	if end := recv[pb.SanctumEndNoti](alice, pb.MsgSanctumEndNoti); end.Reason != pb.SanctumEndReason_SANCTUM_END_NOT_ENOUGH_PLAYERS {
+		t.Fatalf("end: %+v", end)
+	}
+	waitFor(t, "the charge to be given back", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.refunded) == 1
+	})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.charged) != 1 || f.charged[0].user != aliceID {
+		t.Fatalf("charges: %+v", f.charged)
+	}
 }

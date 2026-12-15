@@ -266,6 +266,7 @@ func (s *Server) leaveRoom(c *client) error {
 	if game == nil {
 		return nil
 	}
+	c.takeUsage() // the player chose to go: what they used stays charged
 	game.send(link.Frame{Kind: link.KindLeave, Session: c.id})
 	if !s.lobby.send(link.Frame{Kind: link.KindLeave, Session: c.id}) {
 		return failFatal(pb.ErrServerUnavailable, "lobby server unavailable")
@@ -311,20 +312,26 @@ func (s *Server) enterGame(c *client) error {
 		}
 	}
 	if !c.attach(b) {
-		s.refund(c, usage)
+		s.refund(c, usage, "enter_failed")
 		return nil // the connection ended meanwhile
 	}
-	en := link.Enter{PlayerID: c.playerID}
-	if !b.send(link.Frame{Kind: link.KindEnter, Session: c.id, Payload: en.Marshal()}) {
-		c.detachFrom(b)
-		_ = s.cfg.Registry.ReturnToLobby(ctx, c.playerID)
-		s.refund(c, usage)
-		return fail(pb.ErrServerUnavailable, "game server unavailable")
-	}
+	// Kept until the game server lets the player go: if it turns them away or
+	// ends the game before it began, the charge is given back (dispatchGame).
+	c.setUsage(usage)
+	// Recorded before the game server can answer: a turn-away resets the
+	// player's place in Redis, which must not be undone by this write.
 	if usage != 0 && loc.Room != "" {
 		if err := s.cfg.Registry.SetUserPaid(ctx, c.playerID, loc.Room); err != nil {
 			s.log.Warn("cannot record the charge", "player", c.playerID, "room", loc.Room, "err", err)
 		}
+	}
+	en := link.Enter{PlayerID: c.playerID}
+	if !b.send(link.Frame{Kind: link.KindEnter, Session: c.id, Payload: en.Marshal()}) {
+		c.detachFrom(b)
+		c.takeUsage()
+		_ = s.cfg.Registry.ReturnToLobby(ctx, c.playerID)
+		s.refund(c, usage, "enter_failed")
+		return fail(pb.ErrServerUnavailable, "game server unavailable")
 	}
 	return nil
 }
@@ -515,8 +522,14 @@ func (s *Server) dispatchGame(b *backend) func(link.Frame) {
 		case link.KindData:
 			c.enqueue(f.MsgID, f.Payload)
 		case link.KindLeave:
-			// The game server turned the player away: back to the lobby.
+			// The game server turned the player away or ended the game: back
+			// to the lobby. When the player got nothing for it, the charge is
+			// given back; the call to IAM must not hold up this link, which
+			// every player of the game server shares.
 			c.detachFrom(b)
+			if usage := c.takeUsage(); usage != 0 && s.cfg.IAM != nil && len(f.Payload) > 0 && f.Payload[0] == link.LeaveUnserved {
+				go s.refund(c, usage, "game_not_served")
+			}
 		case link.KindDisconnect:
 			c.closeWith(nil)
 		}

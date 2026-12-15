@@ -98,8 +98,9 @@ func (r *room) ownerID() string {
 
 func (r *room) OnJoin(s *gamehost.Session, _ *pb.JoinedRes) {
 	if r.phase != phWaiting {
-		// A late attendee: the game has begun without them.
-		r.env.Eject(s)
+		// A late attendee: the game has begun without them, so what they
+		// were charged for entering is given back.
+		r.env.EjectUnserved(s)
 		return
 	}
 	p := &player{sess: s}
@@ -577,7 +578,11 @@ func (r *room) finish(reason pb.SanctumEndReason) {
 			}
 		})
 	}
-	r.env.End()
+	if played {
+		r.env.End()
+	} else {
+		r.env.EndUnserved() // it never began (too few characters): nobody pays for it
+	}
 }
 
 // ---- Notifications ----

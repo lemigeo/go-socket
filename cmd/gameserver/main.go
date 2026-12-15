@@ -42,7 +42,7 @@ func main() {
 		sPlace = flag.Duration("sanctum-place", 20*time.Second, "sanctum: time to choose the start cells")
 		sTurn  = flag.Duration("sanctum-turn", 10*time.Second, "sanctum: one character's turn")
 		sGame  = flag.Duration("sanctum-time", 3*time.Minute, "sanctum: how long a game is played")
-		sMoney = flag.Int64("sanctum-reward", 100, "sanctum: game money for every character that is alive at the end")
+		sMoney = flag.Int64("sanctum-reward", 100, "sanctum: game money for every character that is alive at the end; 0 gives none")
 		debug  = flag.Bool("debug", false, "verbose logging")
 	)
 	flag.Parse()
@@ -107,7 +107,7 @@ func main() {
 		log.Warn("no -dsn / $GAME_DSN: characters, maps and logs are kept in this process only, and rooms of the lobby's table are not closed when a game is over")
 	}
 
-	g, ok := games.New(*gameName, games.Options{Sanctum: sanctum.Config{
+	sanctumCfg := sanctum.Config{
 		Store:     sanctumStore,
 		Run:       run,
 		WaitTime:  *sWait,
@@ -115,7 +115,12 @@ func main() {
 		TurnTime:  *sTurn,
 		GameTime:  *sGame,
 		Reward:    *sMoney,
-	}})
+	}
+	if err := sanctumCfg.Validate(); err != nil {
+		log.Error("bad sanctum settings", "err", err)
+		os.Exit(2)
+	}
+	g, ok := games.New(*gameName, games.Options{Sanctum: sanctumCfg})
 	if !ok {
 		log.Error("unknown game", "game", *gameName, "games", games.Names())
 		os.Exit(1)

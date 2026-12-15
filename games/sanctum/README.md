@@ -42,7 +42,7 @@ go run ./cmd/lobbyserver -game sanctum -max-room-players 6 -dsn 'user:pass@tcp(1
 go run ./cmd/gameserver -game sanctum -dsn 'user:pass@tcp(127.0.0.1:4406)/go_socket' -sanctum-time 3m -sanctum-turn 10s
 ```
 
-게임 서버 옵션(sanctum): `-dsn`(환경 변수 `GAME_DSN`, 비우면 메모리), `-sanctum-wait`(대기 30s), `-sanctum-place`(배치 20s), `-sanctum-turn`(턴 10s), `-sanctum-time`(게임 시간 3m), `-sanctum-reward`(보상 100). `-dsn`이 없으면 캐릭터·맵·로그를 프로세스 안에만 두고 방 테이블도 닫지 않습니다(개발용).
+게임 서버 옵션(sanctum): `-dsn`(환경 변수 `GAME_DSN`, 비우면 메모리), `-sanctum-wait`(대기 30s), `-sanctum-place`(배치 20s), `-sanctum-turn`(턴 10s), `-sanctum-time`(게임 시간 3m), `-sanctum-reward`(보상 100, 0이면 보상 없음, 음수는 시작 때 거부). `-dsn`이 없으면 캐릭터·맵·로그를 프로세스 안에만 두고 방 테이블도 닫지 않습니다(개발용).
 
 ## 코드 구성
 

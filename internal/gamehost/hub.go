@@ -39,6 +39,9 @@ type event struct {
 	payload []byte
 	rh      *roomHandle // evRoomEject, evRoomEnd
 	sess    *Session    // evRoomEject
+	// unserved: the players sent to the lobby got nothing for entering
+	// (evRoomEject, evRoomEnd); the gateway refunds them.
+	unserved bool
 }
 
 type roomHandle struct {
@@ -141,9 +144,9 @@ func (h *Hub) Run(ctx context.Context) {
 			case evLinkClosed:
 				h.onLinkClosed(ev.link)
 			case evRoomEject:
-				h.onRoomEject(ev.rh, ev.sess)
+				h.onRoomEject(ev.rh, ev.sess, ev.unserved)
 			case evRoomEnd:
-				h.onRoomEnd(ev.rh)
+				h.onRoomEnd(ev.rh, ev.unserved)
 			}
 		}
 	}
@@ -218,8 +221,10 @@ func (h *Hub) createRoom(payload []byte) byte {
 		owner = req.Owner
 	}
 	rh.room = newRoom(h.cfg.Game, rh.id, rh.name, owner, rh.max, h.cfg.TickRate, h.log,
-		func(s *Session) { h.postFromRoom(event{kind: evRoomEject, rh: rh, sess: s}) },
-		func() { h.postFromRoom(event{kind: evRoomEnd, rh: rh}) })
+		func(s *Session, unserved bool) {
+			h.postFromRoom(event{kind: evRoomEject, rh: rh, sess: s, unserved: unserved})
+		},
+		func(unserved bool) { h.postFromRoom(event{kind: evRoomEnd, rh: rh, unserved: unserved}) })
 	h.rooms[rh.id] = rh
 	go rh.room.run(h.ctx)
 	h.publishRooms()
@@ -282,24 +287,30 @@ func (h *Hub) onEnter(ev event) {
 // back to the lobby, the client is told to go there, and the gateway stops
 // routing its room messages to this server.
 func (h *Hub) turnAway(s *Session) {
-	h.sendToLobby(s)
+	h.sendToLobby(s, true)
 	h.log.Info("player refused: not an attendee", "player", s.PlayerID)
 }
 
 // sendToLobby puts the player's state in Redis back to the lobby, tells the
 // client to go there and makes the gateway stop routing its room messages here.
-func (h *Hub) sendToLobby(s *Session) {
+// unserved tells the gateway that the player got nothing for entering, so it
+// gives back what the player was charged (link.LeaveUnserved).
+func (h *Hub) sendToLobby(s *Session, unserved bool) {
 	h.loc.ReturnToLobby(s.PlayerID)
 	s.Send(pb.MsgMoveToLobbyNoti, nil)
-	s.key.link.Send(link.Frame{Kind: link.KindLeave, Session: s.key.id})
+	f := link.Frame{Kind: link.KindLeave, Session: s.key.id}
+	if unserved {
+		f.Payload = []byte{link.LeaveUnserved}
+	}
+	s.key.link.Send(f)
 }
 
 // onRoomEject is a room sending one of its players to the lobby.
-func (h *Hub) onRoomEject(rh *roomHandle, s *Session) {
+func (h *Hub) onRoomEject(rh *roomHandle, s *Session, unserved bool) {
 	if s == nil || s.room != rh {
 		return // left already
 	}
-	h.sendToLobby(s)
+	h.sendToLobby(s, unserved)
 	h.releaseInLobby(rh, s.PlayerID)
 	h.removeSession(s)
 	h.log.Debug("player sent to the lobby", "player", s.PlayerID, "room", rh.id)
@@ -322,13 +333,13 @@ func (h *Hub) releaseInLobby(rh *roomHandle, player string) {
 
 // onRoomEnd is a room declaring itself over: everybody goes back to the lobby,
 // the reservations that were never used end and the room closes.
-func (h *Hub) onRoomEnd(rh *roomHandle) {
+func (h *Hub) onRoomEnd(rh *roomHandle, unserved bool) {
 	if h.rooms[rh.id] != rh {
 		return
 	}
 	for _, s := range h.sessions {
 		if s.room == rh {
-			h.sendToLobby(s)
+			h.sendToLobby(s, unserved)
 			h.releaseInLobby(rh, s.PlayerID)
 			h.removeSession(s)
 		}

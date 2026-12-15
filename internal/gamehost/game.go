@@ -72,8 +72,8 @@ type RoomEnv struct {
 
 	// Set by the hub before the room's goroutine starts.
 	post  func(fn func())
-	eject func(s *Session)
-	end   func()
+	eject func(s *Session, unserved bool)
+	end   func(unserved bool)
 }
 
 func (e *RoomEnv) ID() string          { return e.id }
@@ -97,11 +97,20 @@ func (e *RoomEnv) Post(fn func()) { e.post(fn) }
 // place in Redis is the lobby again and the gateway stops routing room
 // messages to this server. OnLeave follows. Ejecting somebody who is not in
 // the room does nothing.
-func (e *RoomEnv) Eject(p *Session) { e.eject(p) }
+func (e *RoomEnv) Eject(p *Session) { e.eject(p, false) }
+
+// EjectUnserved is Eject for a player who got nothing for entering: the
+// gateway gives back what the player was charged for the game. Use it when the
+// game could not be played for them (they came too late, say).
+func (e *RoomEnv) EjectUnserved(p *Session) { e.eject(p, true) }
 
 // End ejects everybody that is in the room and everybody that still holds a
 // reservation, and closes the room. It is how a game says it is over.
-func (e *RoomEnv) End() { e.end() }
+func (e *RoomEnv) End() { e.end(false) }
+
+// EndUnserved is End for a game that was over before it was played (too few
+// players, say): everybody in the room gets back what they were charged.
+func (e *RoomEnv) EndUnserved() { e.end(true) }
 
 // Info is the room as the client sees it, with the current player count.
 func (e *RoomEnv) Info() *pb.RoomInfo {

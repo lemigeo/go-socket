@@ -48,6 +48,22 @@ type IAM struct {
 	UsageSeconds int64
 	// Timeout bounds each call to IAM; default 5 seconds.
 	Timeout time.Duration
+	// QuotaCacheTTL is how long the answer of the check before creating or
+	// joining a room, or starting a game, is reused for the same connection,
+	// so that a client that repeats those requests cannot make the gateway call
+	// IAM every time. Default 3 seconds; a negative value turns the reuse off.
+	// The charge at ENTER_GAME_REQ always asks IAM.
+	QuotaCacheTTL time.Duration
+}
+
+func (a *IAM) quotaTTL() time.Duration {
+	switch {
+	case a.QuotaCacheTTL < 0:
+		return 0
+	case a.QuotaCacheTTL == 0:
+		return 3 * time.Second
+	}
+	return a.QuotaCacheTTL
 }
 
 func (a *IAM) service() string {
@@ -94,7 +110,8 @@ func (s *Server) iamLogin(c *client, req *pb.LoginReq) (string, error) {
 		s.log.Error("cannot map the IAM account to a player", "user", user.ID, "err", err)
 		return "", failFatal(pb.ErrServerUnavailable, "login unavailable")
 	}
-	c.iamUser, c.iamToken, c.orgID = user.ID, req.Token, req.OrgId
+	c.iamUser, c.orgID = user.ID, req.OrgId
+	c.setToken(req.Token)
 	return strconv.FormatUint(uid, 10), nil
 }
 
@@ -147,7 +164,8 @@ func (s *Server) handleTokenUpdate(c *client, req *pb.TokenUpdateReq) error {
 		s.log.Warn("token of another account", "player", c.playerID, "session", c.id)
 		return failFatal(pb.ErrUnauthorized, "token belongs to another account")
 	}
-	c.iamToken = req.Token
+	c.setToken(req.Token)
+	c.quotaAt = time.Time{} // the next check asks IAM with the new token
 	return s.sendUserInfo(c, ctx)
 }
 
@@ -225,10 +243,18 @@ func iamRequestError(err error) error {
 // game, whether the player's plan allows it now, so a player whose quota is
 // used up stays in the lobby and never gets into a room that would turn them
 // away at the game server. The charge itself is still made at ENTER_GAME_REQ.
+//
+// IAM's answer (yes, or no with the reason) is reused for QuotaCacheTTL, so a
+// client that sends these requests in a row costs one call to IAM, not one per
+// request. A failed call (expired token, IAM down) is not reused.
 func (s *Server) requireQuota(c *client) error {
 	a := s.cfg.IAM
 	if a == nil || a.UsageSeconds <= 0 {
 		return nil
+	}
+	ttl := a.quotaTTL()
+	if ttl > 0 && !c.quotaAt.IsZero() && time.Since(c.quotaAt) < ttl {
+		return c.quotaErr
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, a.timeout())
 	defer cancel()
@@ -236,18 +262,21 @@ func (s *Server) requireQuota(c *client) error {
 	if err != nil {
 		return iamRequestError(err)
 	}
-	if acc.Allowed {
-		return nil
-	}
-	switch acc.Reason {
-	case "quota_exceeded", "quota_exhausted":
-		var retry uint32
-		if acc.RetryAfterSeconds != nil && *acc.RetryAfterSeconds > 0 {
-			retry = uint32(*acc.RetryAfterSeconds)
+	var verdict error
+	if !acc.Allowed {
+		switch acc.Reason {
+		case "quota_exceeded", "quota_exhausted":
+			var retry uint32
+			if acc.RetryAfterSeconds != nil && *acc.RetryAfterSeconds > 0 {
+				retry = uint32(*acc.RetryAfterSeconds)
+			}
+			verdict = &gwError{code: pb.ErrQuotaExceeded, msg: "the plan's quota is used up", retry: retry}
+		default:
+			verdict = fail(pb.ErrServiceDenied, "no access to the game service: "+acc.Reason)
 		}
-		return &gwError{code: pb.ErrQuotaExceeded, msg: "the plan's quota is used up", retry: retry}
 	}
-	return fail(pb.ErrServiceDenied, "no access to the game service: "+acc.Reason)
+	c.quotaAt, c.quotaErr = time.Now(), verdict
+	return verdict
 }
 
 // charge takes the cost of entering a game from the player's plan. usageID is
@@ -261,6 +290,7 @@ func (s *Server) charge(c *client) (usageID int64, err error) {
 	defer cancel()
 	now := time.Now()
 	key := fmt.Sprintf("enter-%s-%d", c.playerID, now.UnixNano())
+	c.quotaAt = time.Time{} // the plan's numbers change with this charge
 	u, err := a.Client.Consume(ctx, c.iamToken, a.service(), c.orgID, now, a.UsageSeconds, key)
 	if err != nil {
 		if !errors.Is(err, iam.ErrUnauthorized) && !errors.Is(err, iam.ErrUnavailable) {
@@ -287,13 +317,13 @@ func (s *Server) refuseEntry(c *client, err error) {
 
 // refund gives the charge back when the player could not be sent to the game
 // after all. It is best effort.
-func (s *Server) refund(c *client, usageID int64) {
+func (s *Server) refund(c *client, usageID int64, reason string) {
 	if usageID == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.IAM.timeout())
 	defer cancel()
-	if err := s.cfg.IAM.Client.Refund(ctx, c.iamToken, usageID, 0, "enter_failed"); err != nil {
+	if err := s.cfg.IAM.Client.Refund(ctx, c.token(), usageID, 0, reason); err != nil {
 		s.log.Warn("cannot refund the charge", "player", c.playerID, "usage", usageID, "err", err)
 	}
 }

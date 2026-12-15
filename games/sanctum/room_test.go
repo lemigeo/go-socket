@@ -216,7 +216,7 @@ func presetCharacter(t *testing.T, s *Memory, player string, health, luck int) {
 }
 
 func fastConfig(s *Memory) Config {
-	return Config{Store: s, WaitTime: 5 * time.Second, PlaceTime: 3 * time.Second, TurnTime: 3 * time.Second, GameTime: 30 * time.Second, Seed: 11}
+	return Config{Store: s, WaitTime: 5 * time.Second, PlaceTime: 3 * time.Second, TurnTime: 3 * time.Second, GameTime: 30 * time.Second, Reward: 100, Seed: 11}
 }
 
 func boardOf(m *pb.SanctumMapNoti) *Board {
@@ -1015,5 +1015,25 @@ func TestALateAttendeeIsSentBack(t *testing.T) {
 	ts.write(link.Frame{Kind: link.KindEnter, Session: 3, Payload: link.Enter{PlayerID: "carol"}.Marshal()})
 	if !carol.leftToLobby(2 * time.Second) {
 		t.Fatal("a late attendee stayed in the game")
+	}
+}
+
+// Reward 0 means no reward; it is not replaced by a default.
+func TestZeroRewardIsKept(t *testing.T) {
+	g := New(Config{Reward: 0}).(*game)
+	if g.cfg.Reward != 0 {
+		t.Fatalf("reward = %d", g.cfg.Reward)
+	}
+}
+
+// A negative reward is refused: the database keeps money unsigned.
+func TestNegativeRewardIsRefused(t *testing.T) {
+	if err := (Config{Reward: -1}).Validate(); err == nil {
+		t.Fatal("a negative reward was accepted")
+	}
+	for _, r := range []int64{0, 100} {
+		if err := (Config{Reward: r}).Validate(); err != nil {
+			t.Fatalf("reward %d: %v", r, err)
+		}
 	}
 }

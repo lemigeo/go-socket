@@ -57,7 +57,7 @@
 - 같은 룸 재입장은 차감하지 않습니다(`Location.Paid == Location.Room`). 이를 위해 레지스트리에 `room`·`paid` 필드, `SetUserGame`, `SetUserPaid`, `EnterLobby`를 추가했고, 로비에서 게임을 시작할 때 룸 ID를 기록합니다. 게임 중인 사용자가 다시 로그인하면 위치를 로비로 덮어쓰지 않고 게임 위치를 유지합니다(`EnterLobby`). 로비로 돌아가면 `room`·`paid`를 지웁니다.
 - 2026-12-14 추가: `CREATE_ROOM_REQ`·`JOIN_ROOM_REQ`·`START_GAME_REQ`는 `Server.forward`에서 로비로 넘기기 전에 `requireQuota`(`internal/gateway/iam.go`)로 IAM `GET .../access?seconds=<usage-seconds>`를 부릅니다(차감 없음). IAM이 `quota_exceeded`와 `retryAfterSeconds`를 주면 `ERR_QUOTA_EXCEEDED`로 거절합니다. kotlin-iam의 `seconds` 파라미터는 아직 컴파일·실행해 보지 못했습니다(`checkQuota` 분리 포함). 이 확인은 요청마다 IAM 호출 1회가 늘어납니다. 확인과 차감 사이에 다른 곳에서 쿼터가 소진될 수 있으므로 `ENTER_GAME_REQ` 차감과 로비 복귀는 그대로 마지막 방어선입니다. `iam.CheckAccess`의 시그니처가 `seconds`를 받도록 바뀌었습니다.
 - 쿼터가 모자라거나 플랜 거절(`ERR_QUOTA_EXCEEDED`, `ERR_SERVICE_DENIED`)이면 게이트웨이가 로비에 `KindLeave`를 보내 방 좌석을 돌려주고 로비로 돌려보냅니다(`LEFT_RES`). 방 만들기·들어가기·시작 단계에서 먼저 막지만, 확인 뒤에 쿼터가 소진되면 입장에서 걸려 로비로 돌아옵니다. 게임 서버가 잡아 둔 그 사람 자리는 예약 만료로 사라집니다.
-- 한계: 차감 뒤 게임 서버가 비동기로 입장을 거절하면(참석자 아님 등) 환급하지 않습니다(게이트웨이에서 게임 서버로 보내지 못한 경우만 환급). 게임에 한 번 들어갔다가 연결이 끊긴 플레이어는 다시 로그인해 같은 룸에 입장을 요청해도 게임 서버가 참석자로 받아 주지 않고 로비로 돌려보냅니다(차감은 되지 않음). 게임 중 재접속(다시 들어와 이어서 하기)은 게임 서버가 지원하지 않습니다. 게임 서버와 로비 서버는 사용자 토큰을 모릅니다(토큰은 게이트웨이만 갖고 있고, 서버끼리는 숫자 플레이어 ID만 씁니다).
+- 한계: 환급은 게임 서버가 "제공하지 못함"(`link.LeaveUnserved`)을 표시해 로비로 돌려보낸 경우(`turnAway`, sanctum의 늦은 참석자와 시작 전 종료)에만 합니다. 환급 시점에 연결이 이미 끊겼거나 access token이 만료됐으면 환급은 실패하고 로그만 남습니다(재시도 없음). 환급 요청은 별도 고루틴에서 부릅니다. 링크 읽기 고루틴을 막지 않기 위해서입니다. 게임에 한 번 들어갔다가 연결이 끊긴 플레이어는 다시 로그인해 같은 룸에 입장을 요청해도 게임 서버가 참석자로 받아 주지 않고 로비로 돌려보냅니다(차감은 되지 않음). 게임 중 재접속(다시 들어와 이어서 하기)은 게임 서버가 지원하지 않습니다. 게임 서버와 로비 서버는 사용자 토큰을 모릅니다(토큰은 게이트웨이만 갖고 있고, 서버끼리는 숫자 플레이어 ID만 씁니다).
 - 토큰 수명 중 로그아웃·비활성화는 IAM 쪽에서 요청마다 확인하므로 다음 `USER_INFO_REQ`나 입장 때 반영됩니다. 게이트웨이는 이미 입장한 게임 중간에 토큰을 다시 확인하지 않습니다.
 
 ## VS Code 디버그 설정 (2026-12-15)
@@ -74,3 +74,4 @@
 - 방 목록 외의 영속 저장(유저 데이터 등), 메트릭(Prometheus), 매치메이킹은 아직 없습니다. 게임 루프 안에서 DB를 직접 호출하지 않고 별도 goroutine/큐로 비동기 저장
 - Room에 대한 기준을 정리하고 적당한 규모의 참여자가 들어올 수 있도록 구성
 - 패킷에 시퀀스/ACK가 없어서 신뢰성은 TCP에 의존합니다. 위치 데이터는 UDP를 통해 처리
+- 2026-12-15 리뷰 반영: (1) 환급: 위 한계 항목. `RoomEnv.Eject/End`는 환급 없음, `EjectUnserved/EndUnserved`는 환급. sanctum은 `finish`에서 게임이 시작되지 않았으면(`!played`) `EndUnserved`를 씁니다. (2) `requireQuota`의 IAM 답을 연결마다 `QuotaCacheTTL`(기본 3초, 음수면 끄기) 동안 재사용합니다. 토큰 갱신·입장 차감 때 비웁니다. 거절 답을 재사용하면 `retry_after_seconds`가 최대 3초 낡을 수 있습니다. (3) sanctum `Reward`는 0이 "보상 없음"입니다(기본 100은 `-sanctum-reward` 플래그 쪽). 음수는 `Config.Validate`가 거부하고 `cmd/gameserver`가 시작 때 종료합니다. `sanctum.Config`를 직접 만드는 코드는 `Reward`를 명시해야 합니다.

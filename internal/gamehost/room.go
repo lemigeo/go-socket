@@ -45,7 +45,7 @@ type Room struct {
 
 // newRoom creates the room; owner is the lobby's creator of the game (or ""),
 // eject and end are what RoomEnv.Eject and RoomEnv.End do (the hub's business).
-func newRoom(g Game, id, name, owner string, max, tickRate int, log *slog.Logger, eject func(*Session), end func()) *Room {
+func newRoom(g Game, id, name, owner string, max, tickRate int, log *slog.Logger, eject func(*Session, bool), end func(bool)) *Room {
 	log = log.With("room", id)
 	env := &RoomEnv{id: id, name: name, owner: owner, max: max, tickRate: tickRate, log: log, eject: eject, end: end}
 	r := &Room{
