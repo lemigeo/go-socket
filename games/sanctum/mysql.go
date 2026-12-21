@@ -47,19 +47,30 @@ func (s *MySQL) LoadOrCreateCharacter(ctx context.Context, playerID string, def 
 	// The unique key on uid makes two servers creating the same character at
 	// once safe: one insert wins and both read the winner's row.
 	if _, err := s.db.ExecContext(ctx,
-		"INSERT INTO sanctum_character (uid, nickname, health, luck, money, created_at, updated_at) VALUES (?, ?, ?, ?, 0, NOW(), NOW()) "+
+		"INSERT INTO sanctum_character (uid, nickname, health, luck, shape, face, color, money, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NOW(), NOW()) "+
 			"ON DUPLICATE KEY UPDATE id = id",
-		uid, def.Nickname, def.Health, def.Luck); err != nil {
+		uid, def.Nickname, def.Health, def.Luck, def.Shape, def.Face, def.Color); err != nil {
 		return Character{}, err
 	}
 	c := Character{PlayerID: playerID}
 	err := s.db.QueryRowContext(ctx,
-		"SELECT id, nickname, health, luck, money FROM sanctum_character WHERE uid = ?", uid).
-		Scan(&c.ID, &c.Nickname, &c.Health, &c.Luck, &c.Money)
+		"SELECT id, nickname, health, luck, money, shape, face, color FROM sanctum_character WHERE uid = ?", uid).
+		Scan(&c.ID, &c.Nickname, &c.Health, &c.Luck, &c.Money, &c.Shape, &c.Face, &c.Color)
 	if err != nil {
 		return Character{}, err
 	}
 	return c, nil
+}
+
+func (s *MySQL) SaveLook(ctx context.Context, playerID string, shape, face, color int) error {
+	uid, ok := parseID(playerID)
+	if !ok {
+		return ErrBadPlayerID
+	}
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE sanctum_character SET shape = ?, face = ?, color = ?, updated_at = NOW() WHERE uid = ?",
+		shape, face, color, uid)
+	return err
 }
 
 func (s *MySQL) FindOrSaveMap(ctx context.Context, hash string, data MapData) (uint64, bool, error) {

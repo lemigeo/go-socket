@@ -39,9 +39,14 @@ func OpenMySQL(ctx context.Context, dsn string) (*MySQL, error) {
 }
 
 func (s *MySQL) Create(ctx context.Context, name string, uid uint64) (uint64, error) {
+	return s.CreateWithMax(ctx, name, uid, 0)
+}
+
+// CreateWithMax stores the room's own capacity in max_players (0: none).
+func (s *MySQL) CreateWithMax(ctx context.Context, name string, uid uint64, max uint32) (uint64, error) {
 	res, err := s.db.ExecContext(ctx,
-		"INSERT INTO room (name, uid, participants, status, created_at, updated_at) VALUES (?, ?, 1, ?, NOW(), NOW())",
-		name, uid, StatusActive)
+		"INSERT INTO room (name, uid, participants, max_players, status, created_at, updated_at) VALUES (?, ?, 1, ?, ?, NOW(), NOW())",
+		name, uid, max, StatusActive)
 	if err != nil {
 		return 0, err
 	}
@@ -56,8 +61,8 @@ func (s *MySQL) Create(ctx context.Context, name string, uid uint64) (uint64, er
 // never both take the last seat.
 func (s *MySQL) Join(ctx context.Context, id uint64, max uint32) (Room, error) {
 	res, err := s.db.ExecContext(ctx,
-		"UPDATE room SET participants = participants + 1, updated_at = NOW() WHERE id = ? AND status = ? AND participants < ?",
-		id, StatusActive, max)
+		"UPDATE room SET participants = participants + 1, updated_at = NOW() WHERE id = ? AND status = ? AND participants < IF(max_players > 0 AND max_players < ?, max_players, ?)",
+		id, StatusActive, max, max)
 	if err != nil {
 		return Room{}, err
 	}
@@ -69,9 +74,11 @@ func (s *MySQL) Join(ctx context.Context, id uint64, max uint32) (Room, error) {
 		name         string
 		participants uint32
 		status       uint8
+		maxPlayers   uint32
+		ageSec       int64
 	)
-	err = s.db.QueryRowContext(ctx, "SELECT name, participants, status FROM room WHERE id = ?", id).
-		Scan(&name, &participants, &status)
+	err = s.db.QueryRowContext(ctx, "SELECT name, participants, status, max_players, TIMESTAMPDIFF(SECOND, created_at, NOW()) FROM room WHERE id = ?", id).
+		Scan(&name, &participants, &status, &maxPlayers, &ageSec)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Room{}, ErrRoomNotFound
 	}
@@ -80,7 +87,7 @@ func (s *MySQL) Join(ctx context.Context, id uint64, max uint32) (Room, error) {
 	}
 	switch {
 	case n == 1:
-		return Room{ID: id, Name: name, Participants: participants}, nil
+		return Room{ID: id, Name: name, Participants: participants, Max: maxPlayers, Age: age(ageSec)}, nil
 	case status == StatusPlaying:
 		return Room{}, ErrRoomStarted
 	case status != StatusActive:
@@ -90,13 +97,32 @@ func (s *MySQL) Join(ctx context.Context, id uint64, max uint32) (Room, error) {
 	}
 }
 
-// Start flips active -> playing with one conditional UPDATE that also checks
-// the creator, so the game starts at most once, whichever lobby server gets
-// the request. When it changes nothing, a SELECT says why.
+// age turns the seconds TIMESTAMPDIFF gives into a duration (never negative).
+func age(sec int64) time.Duration {
+	if sec < 0 {
+		sec = 0
+	}
+	return time.Duration(sec) * time.Second
+}
+
 func (s *MySQL) Start(ctx context.Context, id, uid uint64) (Room, error) {
-	res, err := s.db.ExecContext(ctx,
-		"UPDATE room SET status = ?, updated_at = NOW() WHERE id = ? AND uid = ? AND status = ?",
-		StatusPlaying, id, uid, StatusActive)
+	return s.start(ctx, id, uid, false)
+}
+
+func (s *MySQL) StartNow(ctx context.Context, id, uid uint64) (Room, error) {
+	return s.start(ctx, id, uid, true)
+}
+
+// start flips active -> playing with one conditional UPDATE that also checks
+// the creator, so the game starts at most once, whichever lobby server gets
+// the request. A room with its own capacity must be full unless force is set.
+// When it changes nothing, a SELECT says why.
+func (s *MySQL) start(ctx context.Context, id, uid uint64, force bool) (Room, error) {
+	query := "UPDATE room SET status = ?, updated_at = NOW() WHERE id = ? AND uid = ? AND status = ?"
+	if !force {
+		query += " AND (max_players = 0 OR participants >= max_players)"
+	}
+	res, err := s.db.ExecContext(ctx, query, StatusPlaying, id, uid, StatusActive)
 	if err != nil {
 		return Room{}, err
 	}
@@ -109,9 +135,10 @@ func (s *MySQL) Start(ctx context.Context, id, uid uint64) (Room, error) {
 		participants uint32
 		owner        uint64
 		status       uint8
+		maxPlayers   uint32
 	)
-	err = s.db.QueryRowContext(ctx, "SELECT name, participants, uid, status FROM room WHERE id = ?", id).
-		Scan(&name, &participants, &owner, &status)
+	err = s.db.QueryRowContext(ctx, "SELECT name, participants, uid, status, max_players FROM room WHERE id = ?", id).
+		Scan(&name, &participants, &owner, &status, &maxPlayers)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Room{}, ErrRoomNotFound
 	}
@@ -120,11 +147,13 @@ func (s *MySQL) Start(ctx context.Context, id, uid uint64) (Room, error) {
 	}
 	switch {
 	case n == 1:
-		return Room{ID: id, Name: name, Participants: participants}, nil
+		return Room{ID: id, Name: name, Participants: participants, Max: maxPlayers}, nil
 	case status == StatusInactive:
 		return Room{}, ErrRoomNotFound
 	case owner != uid:
 		return Room{}, ErrNotOwner
+	case status == StatusActive:
+		return Room{}, ErrRoomNotFull // active and the creator's, so only the seats kept the UPDATE from matching
 	default:
 		return Room{}, ErrRoomStarted
 	}
@@ -164,9 +193,11 @@ func (s *MySQL) LeaveWaiting(ctx context.Context, id uint64) (Room, error) {
 		name         string
 		participants uint32
 		status       uint8
+		maxPlayers   uint32
+		ageSec       int64
 	)
-	err = s.db.QueryRowContext(ctx, "SELECT name, participants, status FROM room WHERE id = ?", id).
-		Scan(&name, &participants, &status)
+	err = s.db.QueryRowContext(ctx, "SELECT name, participants, status, max_players, TIMESTAMPDIFF(SECOND, created_at, NOW()) FROM room WHERE id = ?", id).
+		Scan(&name, &participants, &status, &maxPlayers, &ageSec)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Room{}, ErrRoomNotFound
 	}
@@ -175,7 +206,7 @@ func (s *MySQL) LeaveWaiting(ctx context.Context, id uint64) (Room, error) {
 	}
 	switch {
 	case n == 1:
-		return Room{ID: id, Name: name, Participants: participants}, nil
+		return Room{ID: id, Name: name, Participants: participants, Max: maxPlayers, Age: age(ageSec)}, nil
 	case status == StatusPlaying:
 		return Room{}, ErrRoomStarted
 	default:
@@ -222,7 +253,7 @@ func (s *MySQL) Finish(ctx context.Context, id uint64) error {
 
 func (s *MySQL) ListActive(ctx context.Context, limit int) ([]Room, error) {
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT id, name, participants FROM room WHERE status = ? ORDER BY id LIMIT ?", StatusActive, limit)
+		"SELECT id, name, participants, max_players FROM room WHERE status = ? ORDER BY id LIMIT ?", StatusActive, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +261,7 @@ func (s *MySQL) ListActive(ctx context.Context, limit int) ([]Room, error) {
 	var out []Room
 	for rows.Next() {
 		var r Room
-		if err := rows.Scan(&r.ID, &r.Name, &r.Participants); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Participants, &r.Max); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

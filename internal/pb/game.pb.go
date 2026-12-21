@@ -85,6 +85,7 @@ const (
 	MsgId_SANCTUM_PLACE_REQ  MsgId = 1201 // Cell: choose the start cell
 	MsgId_SANCTUM_ACT_REQ    MsgId = 1202 // SanctumActReq: move one cell, then use a skill
 	MsgId_SANCTUM_LEAVE_REQ  MsgId = 1203 // no body: go back to the lobby (when allowed)
+	MsgId_SANCTUM_LOOK_REQ   MsgId = 1204 // SanctumCharacter: only shape, face and color are read
 	MsgId_SANCTUM_ROOM_NOTI  MsgId = 1210 // SanctumRoomNoti: phase, deadline, characters
 	MsgId_SANCTUM_MAP_NOTI   MsgId = 1211 // SanctumMapNoti: the generated map
 	MsgId_SANCTUM_PLACED_RES MsgId = 1212 // Cell: your start cell as the server accepted it
@@ -130,6 +131,7 @@ var (
 		1201: "SANCTUM_PLACE_REQ",
 		1202: "SANCTUM_ACT_REQ",
 		1203: "SANCTUM_LEAVE_REQ",
+		1204: "SANCTUM_LOOK_REQ",
 		1210: "SANCTUM_ROOM_NOTI",
 		1211: "SANCTUM_MAP_NOTI",
 		1212: "SANCTUM_PLACED_RES",
@@ -172,6 +174,7 @@ var (
 		"SANCTUM_PLACE_REQ":  1201,
 		"SANCTUM_ACT_REQ":    1202,
 		"SANCTUM_LEAVE_REQ":  1203,
+		"SANCTUM_LOOK_REQ":   1204,
 		"SANCTUM_ROOM_NOTI":  1210,
 		"SANCTUM_MAP_NOTI":   1211,
 		"SANCTUM_PLACED_RES": 1212,
@@ -939,6 +942,7 @@ type RoomInfo struct {
 	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	Players       int32                  `protobuf:"varint,3,opt,name=players,proto3" json:"players,omitempty"`
 	MaxPlayers    int32                  `protobuf:"varint,4,opt,name=max_players,json=maxPlayers,proto3" json:"max_players,omitempty"`
+	RemainingMs   int64                  `protobuf:"varint,5,opt,name=remaining_ms,json=remainingMs,proto3" json:"remaining_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -997,6 +1001,13 @@ func (x *RoomInfo) GetPlayers() int32 {
 func (x *RoomInfo) GetMaxPlayers() int32 {
 	if x != nil {
 		return x.MaxPlayers
+	}
+	return 0
+}
+
+func (x *RoomInfo) GetRemainingMs() int64 {
+	if x != nil {
+		return x.RemainingMs
 	}
 	return 0
 }
@@ -1650,6 +1661,9 @@ type SanctumCharacter struct {
 	MaxHealth     int32                  `protobuf:"varint,4,opt,name=max_health,json=maxHealth,proto3" json:"max_health,omitempty"`
 	Alive         bool                   `protobuf:"varint,5,opt,name=alive,proto3" json:"alive,omitempty"`
 	Luck          int32                  `protobuf:"varint,6,opt,name=luck,proto3" json:"luck,omitempty"` // critical hit chance in 1/1000; only told to its owner
+	Shape         int32                  `protobuf:"varint,7,opt,name=shape,proto3" json:"shape,omitempty"` // dango look: body shape
+	Face          int32                  `protobuf:"varint,8,opt,name=face,proto3" json:"face,omitempty"`   // dango look: face
+	Color         int32                  `protobuf:"varint,9,opt,name=color,proto3" json:"color,omitempty"` // dango look: color
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1722,6 +1736,27 @@ func (x *SanctumCharacter) GetAlive() bool {
 func (x *SanctumCharacter) GetLuck() int32 {
 	if x != nil {
 		return x.Luck
+	}
+	return 0
+}
+
+func (x *SanctumCharacter) GetShape() int32 {
+	if x != nil {
+		return x.Shape
+	}
+	return 0
+}
+
+func (x *SanctumCharacter) GetFace() int32 {
+	if x != nil {
+		return x.Face
+	}
+	return 0
+}
+
+func (x *SanctumCharacter) GetColor() int32 {
+	if x != nil {
+		return x.Color
 	}
 	return 0
 }
@@ -2399,200 +2434,205 @@ func (x *SanctumEndNoti) GetResults() []*SanctumResult {
 var File_game_proto protoreflect.FileDescriptor
 
 const file_game_proto_rawDesc = "" +
-	"\n" +
+"\n" +
 	"\n" +
 	"game.proto\x12\x04game\"V\n" +
-	"\bLoginReq\x12\x14\n" +
-	"\x05token\x18\x01 \x01(\tR\x05token\x12\x1d\n" +
+	"\x08LoginReq\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\x09R\x05token\x12\x1d\n" +
 	"\n" +
-	"client_pub\x18\x02 \x01(\fR\tclientPub\x12\x15\n" +
-	"\x06org_id\x18\x03 \x01(\tR\x05orgId\")\n" +
-	"\bLoginRes\x12\x1d\n" +
+	"client_pub\x18\x02 \x01(\x0cR\x09clientPub\x12\x15\n" +
+	"\x06org_id\x18\x03 \x01(\x09R\x05orgId\")\n" +
+	"\x08LoginRes\x12\x1d\n" +
 	"\n" +
-	"server_pub\x18\x01 \x01(\fR\tserverPub\"4\n" +
-	"\fHeartbeatReq\x12$\n" +
-	"\x0eclient_time_ms\x18\x01 \x01(\x03R\fclientTimeMs\"Z\n" +
-	"\fHeartbeatRes\x12$\n" +
-	"\x0eclient_time_ms\x18\x01 \x01(\x03R\fclientTimeMs\x12$\n" +
-	"\x0eserver_time_ms\x18\x02 \x01(\x03R\fserverTimeMs\"\x98\x01\n" +
-	"\bErrorRes\x12#\n" +
+	"server_pub\x18\x01 \x01(\x0cR\x09serverPub\"4\n" +
+	"\x0cHeartbeatReq\x12$\n" +
+	"\x0eclient_time_ms\x18\x01 \x01(\x03R\x0cclientTimeMs\"Z\n" +
+	"\x0cHeartbeatRes\x12$\n" +
+	"\x0eclient_time_ms\x18\x01 \x01(\x03R\x0cclientTimeMs\x12$\n" +
+	"\x0eserver_time_ms\x18\x02 \x01(\x03R\x0cserverTimeMs\"\x98\x01\n" +
+	"\x08ErrorRes\x12#\n" +
 	"\x04code\x18\x01 \x01(\x0e2\x0f.game.ErrorCodeR\x04code\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\x12\x1d\n" +
+	"\x07message\x18\x02 \x01(\x09R\x07message\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x03 \x01(\rR\trequestId\x12.\n" +
-	"\x13retry_after_seconds\x18\x04 \x01(\rR\x11retryAfterSeconds\"&\n" +
+	"request_id\x18\x03 \x01(\x0dR\x09requestId\x12.\n" +
+	"\x13retry_after_seconds\x18\x04 \x01(\x0dR\x11retryAfterSeconds\"&\n" +
 	"\x0eTokenUpdateReq\x12\x14\n" +
-	"\x05token\x18\x01 \x01(\tR\x05token\"\xfd\x01\n" +
-	"\vUserInfoRes\x12\x17\n" +
-	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x1b\n" +
-	"\tplayer_id\x18\x02 \x01(\tR\bplayerId\x12\x14\n" +
-	"\x05email\x18\x03 \x01(\tR\x05email\x12\x18\n" +
-	"\aallowed\x18\x04 \x01(\bR\aallowed\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reason\x128\n" +
+	"\x05token\x18\x01 \x01(\x09R\x05token\"\xfd\x01\n" +
+	"\x0bUserInfoRes\x12\x17\n" +
+	"\x07user_id\x18\x01 \x01(\x09R\x06userId\x12\x1b\n" +
+	"\x09player_id\x18\x02 \x01(\x09R\x08playerId\x12\x14\n" +
+	"\x05email\x18\x03 \x01(\x09R\x05email\x12\x18\n" +
+	"\x07allowed\x18\x04 \x01(\x08R\x07allowed\x12\x16\n" +
+	"\x06reason\x18\x05 \x01(\x09R\x06reason\x128\n" +
 	"\x18hourly_remaining_seconds\x18\x06 \x01(\x03R\x16hourlyRemainingSeconds\x126\n" +
-	"\x17daily_remaining_seconds\x18\a \x01(\x03R\x15dailyRemainingSeconds\")\n" +
+	"\x17daily_remaining_seconds\x18\x07 \x01(\x03R\x15dailyRemainingSeconds\")\n" +
 	"\n" +
 	"WelcomeRes\x12\x1b\n" +
-	"\tplayer_id\x18\x01 \x01(\tR\bplayerId\"i\n" +
-	"\bRoomInfo\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
-	"\aplayers\x18\x03 \x01(\x05R\aplayers\x12\x1f\n" +
-	"\vmax_players\x18\x04 \x01(\x05R\n" +
-	"maxPlayers\"4\n" +
-	"\fListRoomsRes\x12$\n" +
-	"\x05rooms\x18\x01 \x03(\v2\x0e.game.RoomInfoR\x05rooms\"D\n" +
-	"\rCreateRoomReq\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
-	"\vmax_players\x18\x02 \x01(\x05R\n" +
+	"\x09player_id\x18\x01 \x01(\x09R\x08playerId\"\x8c\x01\n" +
+	"\x08RoomInfo\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\x09R\x02id\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\x09R\x04name\x12\x18\n" +
+	"\x07players\x18\x03 \x01(\x05R\x07players\x12\x1f\n" +
+	"\x0bmax_players\x18\x04 \x01(\x05R\n" +
+	"maxPlayers\x12!\n" +
+	"\x0cremaining_ms\x18\x05 \x01(\x03R\x0bremainingMs\"4\n" +
+	"\x0cListRoomsRes\x12$\n" +
+	"\x05rooms\x18\x01 \x03(\x0b2\x0e.game.RoomInfoR\x05rooms\"D\n" +
+	"\x0dCreateRoomReq\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\x09R\x04name\x12\x1f\n" +
+	"\x0bmax_players\x18\x02 \x01(\x05R\n" +
 	"maxPlayers\"&\n" +
-	"\vJoinRoomReq\x12\x17\n" +
-	"\aroom_id\x18\x01 \x01(\tR\x06roomId\"9\n" +
-	"\vPlayerState\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\x12\f\n" +
-	"\x01x\x18\x02 \x01(\x02R\x01x\x12\f\n" +
+	"\x0bJoinRoomReq\x12\x17\n" +
+	"\x07room_id\x18\x01 \x01(\x09R\x06roomId\"9\n" +
+	"\x0bPlayerState\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\x09R\x02id\x12\x0c\n" +
+	"\x01x\x18\x02 \x01(\x02R\x01x\x12\x0c\n" +
 	"\x01y\x18\x03 \x01(\x02R\x01y\"n\n" +
-	"\tJoinedRes\x12\"\n" +
-	"\x04room\x18\x01 \x01(\v2\x0e.game.RoomInfoR\x04room\x12\x10\n" +
-	"\x03you\x18\x02 \x01(\tR\x03you\x12+\n" +
-	"\aplayers\x18\x03 \x03(\v2\x11.game.PlayerStateR\aplayers\")\n" +
-	"\aMoveReq\x12\x0e\n" +
+	"\x09JoinedRes\x12\"\n" +
+	"\x04room\x18\x01 \x01(\x0b2\x0e.game.RoomInfoR\x04room\x12\x10\n" +
+	"\x03you\x18\x02 \x01(\x09R\x03you\x12+\n" +
+	"\x07players\x18\x03 \x03(\x0b2\x11.game.PlayerStateR\x07players\")\n" +
+	"\x07MoveReq\x12\x0e\n" +
 	"\x02dx\x18\x01 \x01(\x02R\x02dx\x12\x0e\n" +
 	"\x02dy\x18\x02 \x01(\x02R\x02dy\"\x1d\n" +
-	"\aChatReq\x12\x12\n" +
-	"\x04text\x18\x01 \x01(\tR\x04text\"2\n" +
-	"\bChatNoti\x12\x12\n" +
-	"\x04from\x18\x01 \x01(\tR\x04from\x12\x12\n" +
-	"\x04text\x18\x02 \x01(\tR\x04text\"*\n" +
-	"\vPlayerEvent\x12\x1b\n" +
-	"\tplayer_id\x18\x01 \x01(\tR\bplayerId\"L\n" +
-	"\tStateNoti\x12\x12\n" +
+	"\x07ChatReq\x12\x12\n" +
+	"\x04text\x18\x01 \x01(\x09R\x04text\"2\n" +
+	"\x08ChatNoti\x12\x12\n" +
+	"\x04from\x18\x01 \x01(\x09R\x04from\x12\x12\n" +
+	"\x04text\x18\x02 \x01(\x09R\x04text\"*\n" +
+	"\x0bPlayerEvent\x12\x1b\n" +
+	"\x09player_id\x18\x01 \x01(\x09R\x08playerId\"L\n" +
+	"\x09StateNoti\x12\x12\n" +
 	"\x04tick\x18\x01 \x01(\x04R\x04tick\x12+\n" +
-	"\aplayers\x18\x02 \x03(\v2\x11.game.PlayerStateR\aplayers\"\"\n" +
-	"\x04Cell\x12\f\n" +
-	"\x01x\x18\x01 \x01(\x05R\x01x\x12\f\n" +
+	"\x07players\x18\x02 \x03(\x0b2\x11.game.PlayerStateR\x07players\"\"\n" +
+	"\x04Cell\x12\x0c\n" +
+	"\x01x\x18\x01 \x01(\x05R\x01x\x12\x0c\n" +
 	"\x01y\x18\x02 \x01(\x05R\x01y\"@\n" +
-	"\fSanctumFence\x12\f\n" +
-	"\x01x\x18\x01 \x01(\x05R\x01x\x12\f\n" +
+	"\x0cSanctumFence\x12\x0c\n" +
+	"\x01x\x18\x01 \x01(\x05R\x01x\x12\x0c\n" +
 	"\x01y\x18\x02 \x01(\x05R\x01y\x12\x14\n" +
-	"\x05south\x18\x03 \x01(\bR\x05south\"\xac\x01\n" +
+	"\x05south\x18\x03 \x01(\x08R\x05south\"\xec\x01\n" +
 	"\x10SanctumCharacter\x12\x1b\n" +
-	"\tplayer_id\x18\x01 \x01(\tR\bplayerId\x12\x1a\n" +
-	"\bnickname\x18\x02 \x01(\tR\bnickname\x12\x16\n" +
+	"\x09player_id\x18\x01 \x01(\x09R\x08playerId\x12\x1a\n" +
+	"\x08nickname\x18\x02 \x01(\x09R\x08nickname\x12\x16\n" +
 	"\x06health\x18\x03 \x01(\x05R\x06health\x12\x1d\n" +
 	"\n" +
-	"max_health\x18\x04 \x01(\x05R\tmaxHealth\x12\x14\n" +
-	"\x05alive\x18\x05 \x01(\bR\x05alive\x12\x12\n" +
-	"\x04luck\x18\x06 \x01(\x05R\x04luck\"\xee\x01\n" +
+	"max_health\x18\x04 \x01(\x05R\x09maxHealth\x12\x14\n" +
+	"\x05alive\x18\x05 \x01(\x08R\x05alive\x12\x12\n" +
+	"\x04luck\x18\x06 \x01(\x05R\x04luck\x12\x14\n" +
+	"\x05shape\x18\x07 \x01(\x05R\x05shape\x12\x12\n" +
+	"\x04face\x18\x08 \x01(\x05R\x04face\x12\x14\n" +
+	"\x05color\x18\x09 \x01(\x05R\x05color\"\xee\x01\n" +
 	"\x0fSanctumRoomNoti\x12(\n" +
 	"\x05phase\x18\x01 \x01(\x0e2\x12.game.SanctumPhaseR\x05phase\x12!\n" +
-	"\fremaining_ms\x18\x02 \x01(\x03R\vremainingMs\x12\x14\n" +
-	"\x05owner\x18\x03 \x01(\tR\x05owner\x12\x1f\n" +
-	"\vmin_players\x18\x04 \x01(\x05R\n" +
+	"\x0cremaining_ms\x18\x02 \x01(\x03R\x0bremainingMs\x12\x14\n" +
+	"\x05owner\x18\x03 \x01(\x09R\x05owner\x12\x1f\n" +
+	"\x0bmin_players\x18\x04 \x01(\x05R\n" +
 	"minPlayers\x12\x1f\n" +
-	"\vmax_players\x18\x05 \x01(\x05R\n" +
+	"\x0bmax_players\x18\x05 \x01(\x05R\n" +
 	"maxPlayers\x126\n" +
 	"\n" +
-	"characters\x18\x06 \x03(\v2\x16.game.SanctumCharacterR\n" +
+	"characters\x18\x06 \x03(\x0b2\x16.game.SanctumCharacterR\n" +
 	"characters\"\xdc\x01\n" +
 	"\x0eSanctumMapNoti\x12\x12\n" +
 	"\x04size\x18\x01 \x01(\x05R\x04size\x12(\n" +
-	"\tmountains\x18\x02 \x03(\v2\n" +
-	".game.CellR\tmountains\x12*\n" +
-	"\x06fences\x18\x03 \x03(\v2\x12.game.SanctumFenceR\x06fences\x12&\n" +
-	"\bsanctums\x18\x04 \x03(\v2\n" +
-	".game.CellR\bsanctums\x12\x15\n" +
+	"\x09mountains\x18\x02 \x03(\x0b2\n" +
+	".game.CellR\x09mountains\x12*\n" +
+	"\x06fences\x18\x03 \x03(\x0b2\x12.game.SanctumFenceR\x06fences\x12&\n" +
+	"\x08sanctums\x18\x04 \x03(\x0b2\n" +
+	".game.CellR\x08sanctums\x12\x15\n" +
 	"\x06map_id\x18\x05 \x01(\x03R\x05mapId\x12!\n" +
-	"\fremaining_ms\x18\x06 \x01(\x03R\vremainingMs\"}\n" +
-	"\rSanctumActReq\x12\x1e\n" +
-	"\x04move\x18\x01 \x01(\v2\n" +
+	"\x0cremaining_ms\x18\x06 \x01(\x03R\x0bremainingMs\"}\n" +
+	"\x0dSanctumActReq\x12\x1e\n" +
+	"\x04move\x18\x01 \x01(\x0b2\n" +
 	".game.CellR\x04move\x12(\n" +
 	"\x05skill\x18\x02 \x01(\x0e2\x12.game.SanctumSkillR\x05skill\x12\"\n" +
-	"\x06target\x18\x03 \x01(\v2\n" +
+	"\x06target\x18\x03 \x01(\x0b2\n" +
 	".game.CellR\x06target\"Y\n" +
 	"\x11SanctumSkillState\x12(\n" +
 	"\x05skill\x18\x01 \x01(\x0e2\x12.game.SanctumSkillR\x05skill\x12\x1a\n" +
-	"\bcooldown\x18\x02 \x01(\x05R\bcooldown\"\x96\x01\n" +
+	"\x08cooldown\x18\x02 \x01(\x05R\x08cooldown\"\x96\x01\n" +
 	"\x0fSanctumTurnNoti\x12\x12\n" +
 	"\x04turn\x18\x01 \x01(\x05R\x04turn\x12\x1b\n" +
-	"\tplayer_id\x18\x02 \x01(\tR\bplayerId\x12!\n" +
-	"\fremaining_ms\x18\x03 \x01(\x03R\vremainingMs\x12/\n" +
-	"\x06skills\x18\x04 \x03(\v2\x17.game.SanctumSkillStateR\x06skills\"\xa9\x01\n" +
+	"\x09player_id\x18\x02 \x01(\x09R\x08playerId\x12!\n" +
+	"\x0cremaining_ms\x18\x03 \x01(\x03R\x0bremainingMs\x12/\n" +
+	"\x06skills\x18\x04 \x03(\x0b2\x17.game.SanctumSkillStateR\x06skills\"\xa9\x01\n" +
 	"\n" +
 	"SanctumHit\x12\x1b\n" +
-	"\tplayer_id\x18\x01 \x01(\tR\bplayerId\x12\x16\n" +
+	"\x09player_id\x18\x01 \x01(\x09R\x08playerId\x12\x16\n" +
 	"\x06damage\x18\x02 \x01(\x05R\x06damage\x12\x1a\n" +
-	"\bcritical\x18\x03 \x01(\bR\bcritical\x12\x1e\n" +
+	"\x08critical\x18\x03 \x01(\x08R\x08critical\x12\x1e\n" +
 	"\n" +
 	"multiplier\x18\x04 \x01(\x02R\n" +
 	"multiplier\x12\x16\n" +
 	"\x06health\x18\x05 \x01(\x05R\x06health\x12\x12\n" +
-	"\x04dead\x18\x06 \x01(\bR\x04dead\"\x82\x02\n" +
+	"\x04dead\x18\x06 \x01(\x08R\x04dead\"\x82\x02\n" +
 	"\x0eSanctumActNoti\x12\x12\n" +
 	"\x04turn\x18\x01 \x01(\x05R\x04turn\x12\x1b\n" +
-	"\tplayer_id\x18\x02 \x01(\tR\bplayerId\x12(\n" +
+	"\x09player_id\x18\x02 \x01(\x09R\x08playerId\x12(\n" +
 	"\x05skill\x18\x03 \x01(\x0e2\x12.game.SanctumSkillR\x05skill\x12\x18\n" +
-	"\askipped\x18\x04 \x01(\bR\askipped\x12$\n" +
-	"\x04hits\x18\x05 \x03(\v2\x10.game.SanctumHitR\x04hits\x12-\n" +
-	"\flit_sanctums\x18\x06 \x03(\v2\n" +
-	".game.CellR\vlitSanctums\x12&\n" +
-	"\bposition\x18\a \x01(\v2\n" +
-	".game.CellR\bposition\"\xbc\x01\n" +
-	"\rSanctumResult\x12\x1b\n" +
-	"\tplayer_id\x18\x01 \x01(\tR\bplayerId\x12\x1a\n" +
-	"\bnickname\x18\x02 \x01(\tR\bnickname\x12\x16\n" +
+	"\x07skipped\x18\x04 \x01(\x08R\x07skipped\x12$\n" +
+	"\x04hits\x18\x05 \x03(\x0b2\x10.game.SanctumHitR\x04hits\x12-\n" +
+	"\x0clit_sanctums\x18\x06 \x03(\x0b2\n" +
+	".game.CellR\x0blitSanctums\x12&\n" +
+	"\x08position\x18\x07 \x01(\x0b2\n" +
+	".game.CellR\x08position\"\xbc\x01\n" +
+	"\x0dSanctumResult\x12\x1b\n" +
+	"\x09player_id\x18\x01 \x01(\x09R\x08playerId\x12\x1a\n" +
+	"\x08nickname\x18\x02 \x01(\x09R\x08nickname\x12\x16\n" +
 	"\x06health\x18\x03 \x01(\x05R\x06health\x12\x14\n" +
-	"\x05alive\x18\x04 \x01(\bR\x05alive\x12\x16\n" +
-	"\x06winner\x18\x05 \x01(\bR\x06winner\x12\x16\n" +
+	"\x05alive\x18\x04 \x01(\x08R\x05alive\x12\x16\n" +
+	"\x06winner\x18\x05 \x01(\x08R\x06winner\x12\x16\n" +
 	"\x06reward\x18\x06 \x01(\x03R\x06reward\x12\x14\n" +
-	"\x05money\x18\a \x01(\x03R\x05money\"o\n" +
+	"\x05money\x18\x07 \x01(\x03R\x05money\"o\n" +
 	"\x0eSanctumEndNoti\x12.\n" +
 	"\x06reason\x18\x01 \x01(\x0e2\x16.game.SanctumEndReasonR\x06reason\x12-\n" +
-	"\aresults\x18\x02 \x03(\v2\x13.game.SanctumResultR\aresults*\xc2\x06\n" +
+	"\x07results\x18\x02 \x03(\x0b2\x13.game.SanctumResultR\x07results*\xd9\x06\n" +
 	"\x05MsgId\x12\x16\n" +
-	"\x12MSG_ID_UNSPECIFIED\x10\x00\x12\r\n" +
-	"\tLOGIN_REQ\x10\x01\x12\x11\n" +
-	"\rHEARTBEAT_REQ\x10\x02\x12\x11\n" +
-	"\rHEARTBEAT_RES\x10\x03\x12\r\n" +
-	"\tLOGIN_RES\x10\x04\x12\x14\n" +
+	"\x12MSG_ID_UNSPECIFIED\x10\x00\x12\x0d\n" +
+	"\x09LOGIN_REQ\x10\x01\x12\x11\n" +
+	"\x0dHEARTBEAT_REQ\x10\x02\x12\x11\n" +
+	"\x0dHEARTBEAT_RES\x10\x03\x12\x0d\n" +
+	"\x09LOGIN_RES\x10\x04\x12\x14\n" +
 	"\x10TOKEN_UPDATE_REQ\x10\x05\x12\x11\n" +
-	"\rUSER_INFO_REQ\x10\x06\x12\x11\n" +
-	"\rUSER_INFO_RES\x10\a\x12\r\n" +
-	"\tERROR_RES\x10\t\x12\x10\n" +
-	"\vWELCOME_RES\x10\xe9\a\x12\x13\n" +
-	"\x0eLIST_ROOMS_REQ\x10\xf2\a\x12\x13\n" +
-	"\x0eLIST_ROOMS_RES\x10\xf3\a\x12\x14\n" +
-	"\x0fCREATE_ROOM_REQ\x10\xf4\a\x12\x12\n" +
-	"\rJOIN_ROOM_REQ\x10\xf5\a\x12\x0f\n" +
+	"\x0dUSER_INFO_REQ\x10\x06\x12\x11\n" +
+	"\x0dUSER_INFO_RES\x10\x07\x12\x0d\n" +
+	"\x09ERROR_RES\x10\x09\x12\x10\n" +
+	"\x0bWELCOME_RES\x10\xe9\x07\x12\x13\n" +
+	"\x0eLIST_ROOMS_REQ\x10\xf2\x07\x12\x13\n" +
+	"\x0eLIST_ROOMS_RES\x10\xf3\x07\x12\x14\n" +
+	"\x0fCREATE_ROOM_REQ\x10\xf4\x07\x12\x12\n" +
+	"\x0dJOIN_ROOM_REQ\x10\xf5\x07\x12\x0f\n" +
 	"\n" +
-	"JOINED_RES\x10\xf6\a\x12\x13\n" +
-	"\x0eLEAVE_ROOM_REQ\x10\xf7\a\x12\r\n" +
-	"\bLEFT_RES\x10\xf8\a\x12\x13\n" +
-	"\x0eSTART_GAME_REQ\x10\xf9\a\x12\x16\n" +
-	"\x11MOVE_TO_ROOM_NOTI\x10\xfa\a\x12\x17\n" +
-	"\x12MOVE_TO_LOBBY_NOTI\x10\xfb\a\x12\x13\n" +
-	"\x0eENTER_GAME_REQ\x10\xfc\a\x12\x13\n" +
-	"\x0eENTER_GAME_RES\x10\xfd\a\x12\x15\n" +
-	"\x10ROOM_UPDATE_NOTI\x10\xfe\a\x12\x15\n" +
-	"\x10ROOM_CLOSED_NOTI\x10\xff\a\x12\r\n" +
-	"\bMOVE_REQ\x10\xcc\b\x12\r\n" +
-	"\bCHAT_REQ\x10\xcd\b\x12\x0e\n" +
-	"\tCHAT_NOTI\x10\xd6\b\x12\x17\n" +
-	"\x12PLAYER_JOINED_NOTI\x10\xd7\b\x12\x15\n" +
-	"\x10PLAYER_LEFT_NOTI\x10\xd8\b\x12\x0f\n" +
+	"JOINED_RES\x10\xf6\x07\x12\x13\n" +
+	"\x0eLEAVE_ROOM_REQ\x10\xf7\x07\x12\x0d\n" +
+	"\x08LEFT_RES\x10\xf8\x07\x12\x13\n" +
+	"\x0eSTART_GAME_REQ\x10\xf9\x07\x12\x16\n" +
+	"\x11MOVE_TO_ROOM_NOTI\x10\xfa\x07\x12\x17\n" +
+	"\x12MOVE_TO_LOBBY_NOTI\x10\xfb\x07\x12\x13\n" +
+	"\x0eENTER_GAME_REQ\x10\xfc\x07\x12\x13\n" +
+	"\x0eENTER_GAME_RES\x10\xfd\x07\x12\x15\n" +
+	"\x10ROOM_UPDATE_NOTI\x10\xfe\x07\x12\x15\n" +
+	"\x10ROOM_CLOSED_NOTI\x10\xff\x07\x12\x0d\n" +
+	"\x08MOVE_REQ\x10\xcc\x08\x12\x0d\n" +
+	"\x08CHAT_REQ\x10\xcd\x08\x12\x0e\n" +
+	"\x09CHAT_NOTI\x10\xd6\x08\x12\x17\n" +
+	"\x12PLAYER_JOINED_NOTI\x10\xd7\x08\x12\x15\n" +
+	"\x10PLAYER_LEFT_NOTI\x10\xd8\x08\x12\x0f\n" +
 	"\n" +
-	"STATE_NOTI\x10\xd9\b\x12\x16\n" +
-	"\x11SANCTUM_START_REQ\x10\xb0\t\x12\x16\n" +
-	"\x11SANCTUM_PLACE_REQ\x10\xb1\t\x12\x14\n" +
-	"\x0fSANCTUM_ACT_REQ\x10\xb2\t\x12\x16\n" +
-	"\x11SANCTUM_LEAVE_REQ\x10\xb3\t\x12\x16\n" +
-	"\x11SANCTUM_ROOM_NOTI\x10\xba\t\x12\x15\n" +
-	"\x10SANCTUM_MAP_NOTI\x10\xbb\t\x12\x17\n" +
-	"\x12SANCTUM_PLACED_RES\x10\xbc\t\x12\x16\n" +
-	"\x11SANCTUM_TURN_NOTI\x10\xbd\t\x12\x15\n" +
-	"\x10SANCTUM_ACT_NOTI\x10\xbe\t\x12\x15\n" +
-	"\x10SANCTUM_END_NOTI\x10\xbf\t*\xed\x03\n" +
-	"\tErrorCode\x12\x13\n" +
+	"STATE_NOTI\x10\xd9\x08\x12\x16\n" +
+	"\x11SANCTUM_START_REQ\x10\xb0\x09\x12\x16\n" +
+	"\x11SANCTUM_PLACE_REQ\x10\xb1\x09\x12\x14\n" +
+	"\x0fSANCTUM_ACT_REQ\x10\xb2\x09\x12\x16\n" +
+	"\x11SANCTUM_LEAVE_REQ\x10\xb3\x09\x12\x15\n" +
+	"\x10SANCTUM_LOOK_REQ\x10\xb4\x09\x12\x16\n" +
+	"\x11SANCTUM_ROOM_NOTI\x10\xba\x09\x12\x15\n" +
+	"\x10SANCTUM_MAP_NOTI\x10\xbb\x09\x12\x17\n" +
+	"\x12SANCTUM_PLACED_RES\x10\xbc\x09\x12\x16\n" +
+	"\x11SANCTUM_TURN_NOTI\x10\xbd\x09\x12\x15\n" +
+	"\x10SANCTUM_ACT_NOTI\x10\xbe\x09\x12\x15\n" +
+	"\x10SANCTUM_END_NOTI\x10\xbf\x09*\xed\x03\n" +
+	"\x09ErrorCode\x12\x13\n" +
 	"\x0fERR_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fERR_BAD_MESSAGE\x10\x01\x12\x17\n" +
 	"\x13ERR_UNKNOWN_MESSAGE\x10\x02\x12\x14\n" +
@@ -2600,13 +2640,13 @@ const file_game_proto_rawDesc = "" +
 	"\x11ERR_NOT_LOGGED_IN\x10\x04\x12\x19\n" +
 	"\x15ERR_ALREADY_LOGGED_IN\x10\x05\x12\x14\n" +
 	"\x10ERR_RATE_LIMITED\x10\x06\x12\x1a\n" +
-	"\x16ERR_SERVER_UNAVAILABLE\x10\a\x12\x10\n" +
-	"\fERR_INTERNAL\x10\b\x12\x17\n" +
+	"\x16ERR_SERVER_UNAVAILABLE\x10\x07\x12\x10\n" +
+	"\x0cERR_INTERNAL\x10\x08\x12\x17\n" +
 	"\x13ERR_ALREADY_IN_ROOM\x10\n" +
 	"\x12\x13\n" +
-	"\x0fERR_NOT_IN_ROOM\x10\v\x12\x16\n" +
-	"\x12ERR_ROOM_NOT_FOUND\x10\f\x12\x11\n" +
-	"\rERR_ROOM_FULL\x10\r\x12\x13\n" +
+	"\x0fERR_NOT_IN_ROOM\x10\x0b\x12\x16\n" +
+	"\x12ERR_ROOM_NOT_FOUND\x10\x0c\x12\x11\n" +
+	"\x0dERR_ROOM_FULL\x10\x0d\x12\x13\n" +
 	"\x0fERR_SERVER_FULL\x10\x0e\x12\x17\n" +
 	"\x13ERR_DUPLICATE_LOGIN\x10\x0f\x12\x16\n" +
 	"\x12ERR_NOT_ROOM_OWNER\x10\x10\x12\x14\n" +
@@ -2615,17 +2655,17 @@ const file_game_proto_rawDesc = "" +
 	"\x12ERR_NO_GAME_SERVER\x10\x13\x12\x16\n" +
 	"\x12ERR_SERVICE_DENIED\x10\x14\x12\x16\n" +
 	"\x12ERR_QUOTA_EXCEEDED\x10\x15*\x7f\n" +
-	"\fSanctumPhase\x12\x1d\n" +
+	"\x0cSanctumPhase\x12\x1d\n" +
 	"\x19SANCTUM_PHASE_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fSANCTUM_WAITING\x10\x01\x12\x13\n" +
 	"\x0fSANCTUM_PLACING\x10\x02\x12\x13\n" +
 	"\x0fSANCTUM_PLAYING\x10\x03\x12\x11\n" +
-	"\rSANCTUM_ENDED\x10\x04*c\n" +
-	"\fSanctumSkill\x12\x16\n" +
+	"\x0dSANCTUM_ENDED\x10\x04*c\n" +
+	"\x0cSanctumSkill\x12\x16\n" +
 	"\x12SANCTUM_SKILL_NONE\x10\x00\x12\x12\n" +
 	"\x0eSANCTUM_STRIKE\x10\x01\x12\x14\n" +
 	"\x10SANCTUM_DIAGONAL\x10\x02\x12\x11\n" +
-	"\rSANCTUM_SMITE\x10\x03*\xa6\x01\n" +
+	"\x0dSANCTUM_SMITE\x10\x03*\xa6\x01\n" +
 	"\x10SanctumEndReason\x12\x1b\n" +
 	"\x17SANCTUM_END_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19SANCTUM_END_LAST_STANDING\x10\x01\x12\x17\n" +

@@ -57,7 +57,7 @@ func (e *RequestTooLargeError) Error() string {
 	return fmt.Sprintf("iam: request exceeds the %s quota of %d seconds", e.Window, e.QuotaSeconds)
 }
 
-// User is the account behind an access token (GET /api/auth/me).
+// User is the account behind an access token (GET /api/me).
 type User struct {
 	ID            string `json:"id"` // UUID
 	Email         string `json:"email"`
@@ -108,7 +108,7 @@ var defaultHTTP = &http.Client{Timeout: 5 * time.Second}
 // account is seen at once.
 func (c *Client) Me(ctx context.Context, token string) (User, error) {
 	var u User
-	if err := c.do(ctx, http.MethodGet, "/api/auth/me", token, nil, &u); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/api/me", token, nil, &u); err != nil {
 		return User{}, err
 	}
 	if u.ID == "" {

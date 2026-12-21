@@ -24,10 +24,15 @@ import (
 // Config configures the lobby server. Zero values select defaults.
 type Config struct {
 	ListenAddr     string // internal address gateways connect to
-	MaxRoomPlayers int    // capacity of every room (the table stores no per-room maximum)
+	MaxRoomPlayers int    // capacity of a room without its own (room.max_players 0); also the upper bound for a room's own
 	ListLimit      int    // most rooms returned by one room list
 	LinkQueue      int    // outgoing frames buffered per gateway link
 	DBQueue        int    // database jobs buffered before new requests are refused
+
+	// RoomWait is how long a waiting room waits for players. When it is over
+	// the lobby starts the game by itself with whoever is in the room (the game
+	// server fills the empty seats with bots). 0: a room waits for its creator.
+	RoomWait time.Duration
 
 	// MaxStarts bounds the game starts that wait on game servers at once.
 	MaxStarts int

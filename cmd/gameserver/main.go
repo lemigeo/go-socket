@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -38,12 +39,15 @@ func main() {
 		reserve  = flag.Duration("reserve-ttl", 30*time.Second, "how long an attendee may take to enter a room created for a game start")
 		dsn      = flag.String("dsn", os.Getenv("GAME_DSN"), "MySQL DSN of the database the games keep their data in: sanctum's characters, maps and logs, and the lobby's room table, whose rooms are closed when their game is over (default: $GAME_DSN; empty: kept in this process only, for development)")
 
-		sWait  = flag.Duration("sanctum-wait", 30*time.Second, "sanctum: how long a room waits for its creator to start the game")
-		sPlace = flag.Duration("sanctum-place", 20*time.Second, "sanctum: time to choose the start cells")
-		sTurn  = flag.Duration("sanctum-turn", 10*time.Second, "sanctum: one character's turn")
-		sGame  = flag.Duration("sanctum-time", 3*time.Minute, "sanctum: how long a game is played")
-		sMoney = flag.Int64("sanctum-reward", 100, "sanctum: game money for every character that is alive at the end; 0 gives none")
-		debug  = flag.Bool("debug", false, "verbose logging")
+		sWait     = flag.Duration("sanctum-wait", 30*time.Second, "sanctum: how long a room waits for its creator to start the game")
+		sPlace    = flag.Duration("sanctum-place", 20*time.Second, "sanctum: time to choose the start cells")
+		sTurn     = flag.Duration("sanctum-turn", envDuration("SANCTUM_TURN", 10*time.Second), "sanctum: one character's turn (default: $SANCTUM_TURN, e.g. 30s, else 10s); 0 has no time limit (the game waits until the character acts, the game time still ends the game)")
+		sGame     = flag.Duration("sanctum-time", 3*time.Minute, "sanctum: how long a game is played")
+		sBotWait  = flag.Duration("sanctum-bot-wait", time.Minute, "sanctum: bots fill a room that still has seats this long after the room was made; 0 turns bots off")
+		sBotFill  = flag.Int("sanctum-bot-fill", 0, "sanctum: fill the room with bots up to this many characters in all (0: up to the room's size)")
+		sBotThink = flag.Duration("sanctum-bot-think", time.Second, "sanctum: how long a bot waits before it plays its turn")
+		sMoney    = flag.Int64("sanctum-reward", 100, "sanctum: game money for every character that is alive at the end; 0 gives none")
+		debug     = flag.Bool("debug", false, "verbose logging")
 	)
 	flag.Parse()
 
@@ -107,14 +111,23 @@ func main() {
 		log.Warn("no -dsn / $GAME_DSN: characters, maps and logs are kept in this process only, and rooms of the lobby's table are not closed when a game is over")
 	}
 
+	turnTime := *sTurn
+	switch {
+	case turnTime < 0:
+		log.Error("-sanctum-turn must not be negative", "value", turnTime)
+		os.Exit(2)
+	case turnTime == 0:
+		turnTime = sanctum.NoTurnLimit
+	}
 	sanctumCfg := sanctum.Config{
 		Store:     sanctumStore,
 		Run:       run,
 		WaitTime:  *sWait,
 		PlaceTime: *sPlace,
-		TurnTime:  *sTurn,
+		TurnTime:  turnTime,
 		GameTime:  *sGame,
 		Reward:    *sMoney,
+		Bot:       sanctum.BotConfig{Wait: *sBotWait, Fill: *sBotFill, Think: *sBotThink}, // level 1 bots (BotConfig.Pick)
 	}
 	if err := sanctumCfg.Validate(); err != nil {
 		log.Error("bad sanctum settings", "err", err)
@@ -171,6 +184,24 @@ func main() {
 }
 
 // envInt reads an integer from the environment; unset or invalid gives 0.
+// envDuration reads a duration such as "30s" from the environment ("0" is
+// zero). An empty or unusable value gives def, so a typo cannot stop the server.
+func envDuration(key string, def time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	if v == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ignoring %s=%q: %v\n", key, v, err)
+		return def
+	}
+	return d
+}
+
 func envInt(key string) int {
 	n, _ := strconv.Atoi(os.Getenv(key))
 	return n

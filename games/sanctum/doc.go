@@ -32,7 +32,8 @@
 //     the ones that did not get a random free cell.
 //  4. Playing: the characters take turns in the order they entered. A turn is
 //     TurnTime (10 s): the character moves one cell (or stays) and must then
-//     use a skill, in one SANCTUM_ACT_REQ. A turn that runs out is skipped. A
+//     use a skill, in one SANCTUM_ACT_REQ. A turn that runs out is skipped (with
+//     TurnTime NoTurnLimit there is no limit: the game waits for the character). A
 //     character without health is out; it may ask to go to the lobby
 //     (SANCTUM_LEAVE_REQ). A character that leaves is out as well.
 //  5. The game ends after GameTime (3 min) or when one character is left.
@@ -44,6 +45,10 @@
 // every game with who played it with which character on which map, and an
 // action log of every turn with its hits. The game and the rewards are written
 // when the game ends, in one transaction (Store.SaveGame).
+//
+// Bots: a room that still has seats BotConfig.Wait after it was made is filled
+// up with bots, and the game starts (see BOTS.md). A bot is a character played
+// by the server; it takes no part in the stored characters and rewards.
 //
 // # Messages
 //
@@ -58,6 +63,7 @@
 //	board.go      the grid, mountains, fences, sanctums, map generation and hash
 //	skills.go     the three skills, their areas and critical hits
 //	room.go       gamehost.RoomLogic: the phases above
+//	bot.go        the bots that fill a room (BOTS.md): levels, what a bot knows, its choice of action
 //	store.go      Store, the in-memory store
 //	mysql.go      the MySQL store
 package sanctum

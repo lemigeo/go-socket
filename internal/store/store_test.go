@@ -335,3 +335,76 @@ func TestMemoryUsersKeepTheirNumber(t *testing.T) {
 		t.Fatal("unknown uid found")
 	}
 }
+
+// A room with its own capacity takes at most that many players, never more
+// than the lobby's capacity, and starts only when every seat is taken.
+func TestMemoryRoomCapacity(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+	id, err := m.CreateWithMax(ctx, "four", 7, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(ctx, id, 7); !errors.Is(err, ErrRoomNotFull) {
+		t.Fatalf("want ErrRoomNotFull with 1/4, got %v", err)
+	}
+	for i := 2; i <= 4; i++ {
+		r, err := m.Join(ctx, id, 8) // lobby capacity 8, room capacity 4
+		if err != nil || r.Participants != uint32(i) || r.Max != 4 {
+			t.Fatalf("join %d: %+v %v", i, r, err)
+		}
+	}
+	if _, err := m.Join(ctx, id, 8); !errors.Is(err, ErrRoomFull) {
+		t.Fatalf("want ErrRoomFull at 4/4, got %v", err)
+	}
+	list, _ := m.ListActive(ctx, 10)
+	if len(list) != 1 || list[0].Max != 4 {
+		t.Fatalf("list: %+v", list)
+	}
+	if r, err := m.Start(ctx, id, 7); err != nil || r.Max != 4 || r.Participants != 4 {
+		t.Fatalf("start when full: %+v %v", r, err)
+	}
+
+	// The lobby's capacity still caps a room that asks for more.
+	big, _ := m.CreateWithMax(ctx, "big", 7, 6)
+	if _, err := m.Join(ctx, big, 2); err != nil { // 2/2
+		t.Fatal(err)
+	}
+	if _, err := m.Join(ctx, big, 2); !errors.Is(err, ErrRoomFull) {
+		t.Fatalf("want ErrRoomFull at the lobby capacity, got %v", err)
+	}
+
+	// A room without its own capacity starts with any number of players.
+	free, _ := m.Create(ctx, "free", 7)
+	if _, err := m.Start(ctx, free, 7); err != nil {
+		t.Fatalf("room without capacity: %v", err)
+	}
+}
+
+// StartNow starts a room that is not full (the lobby's waiting time is over);
+// Join and LeaveWaiting tell how old the room is.
+func TestMemoryStartNow(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+	id, _ := m.CreateWithMax(ctx, "four", 7, 4)
+	if _, err := m.Start(ctx, id, 7); !errors.Is(err, ErrRoomNotFull) {
+		t.Fatalf("want ErrRoomNotFull, got %v", err)
+	}
+	r, err := m.Join(ctx, id, 8)
+	if err != nil || r.Age < 0 || r.Age > time.Minute {
+		t.Fatalf("join: %+v %v", r, err)
+	}
+	if _, err := m.StartNow(ctx, id+99, 7); !errors.Is(err, ErrRoomNotFound) {
+		t.Fatalf("want ErrRoomNotFound, got %v", err)
+	}
+	if _, err := m.StartNow(ctx, id, 8); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("want ErrNotOwner, got %v", err)
+	}
+	got, err := m.StartNow(ctx, id, 7)
+	if err != nil || got.Participants != 2 || got.Max != 4 {
+		t.Fatalf("start now: %+v %v", got, err)
+	}
+	if _, err := m.StartNow(ctx, id, 7); !errors.Is(err, ErrRoomStarted) {
+		t.Fatalf("want ErrRoomStarted, got %v", err)
+	}
+}

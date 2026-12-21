@@ -85,6 +85,7 @@ const (
 	MsgSanctumPlaceReq  = uint16(MsgId_SANCTUM_PLACE_REQ)
 	MsgSanctumActReq    = uint16(MsgId_SANCTUM_ACT_REQ)
 	MsgSanctumLeaveReq  = uint16(MsgId_SANCTUM_LEAVE_REQ)
+	MsgSanctumLookReq   = uint16(MsgId_SANCTUM_LOOK_REQ)
 	MsgSanctumRoomNoti  = uint16(MsgId_SANCTUM_ROOM_NOTI)
 	MsgSanctumMapNoti   = uint16(MsgId_SANCTUM_MAP_NOTI)
 	MsgSanctumPlacedRes = uint16(MsgId_SANCTUM_PLACED_RES)
@@ -171,6 +172,7 @@ var newMessage = map[uint16]func() Message{
 	MsgSanctumPlaceReq:  func() Message { return new(Cell) },
 	MsgSanctumActReq:    func() Message { return new(SanctumActReq) },
 	MsgSanctumLeaveReq:  nil,
+	MsgSanctumLookReq:   func() Message { return new(SanctumCharacter) },
 	MsgSanctumRoomNoti:  func() Message { return new(SanctumRoomNoti) },
 	MsgSanctumMapNoti:   func() Message { return new(SanctumMapNoti) },
 	MsgSanctumPlacedRes: func() Message { return new(Cell) },

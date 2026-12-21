@@ -16,6 +16,10 @@ N x N 칸(2명 5x5 ~ 6명 9x9)에서 2~6명이 턴제로 싸우는 게임입니�
 
 게임이 끝나면 클라이언트는 `MOVE_TO_LOBBY_NOTI`와 `ROOM_CLOSED_NOTI`를 받고, 그 시점부터 로비에서 방을 새로 만들거나 참가할 수 있습니다. 게임 도중 `LEAVE_ROOM_REQ`를 보내면 그 캐릭터는 게임에서 빠진 것으로 처리됩니다(접속 종료와 같습니다).
 
+## 봇
+
+방이 만들어진 지 1분이 지나도 자리가 남아 있으면 서버가 봇을 넣어 게임을 시작합니다. 봇은 4개 레벨이 있고 지금은 1레벨만 들어갑니다. 투입 조건, 레벨별 동작, 설정 값, 실행 옵션, 테스트는 [BOTS.md](BOTS.md)에 있습니다.
+
 ## 메시지
 
 게임 메시지 ID는 1200~1299입니다(`proto/game.proto`).
@@ -42,7 +46,7 @@ go run ./cmd/lobbyserver -game sanctum -max-room-players 6 -dsn 'user:pass@tcp(1
 go run ./cmd/gameserver -game sanctum -dsn 'user:pass@tcp(127.0.0.1:4406)/go_socket' -sanctum-time 3m -sanctum-turn 10s
 ```
 
-게임 서버 옵션(sanctum): `-dsn`(환경 변수 `GAME_DSN`, 비우면 메모리), `-sanctum-wait`(대기 30s), `-sanctum-place`(배치 20s), `-sanctum-turn`(턴 10s), `-sanctum-time`(게임 시간 3m), `-sanctum-reward`(보상 100, 0이면 보상 없음, 음수는 시작 때 거부). `-dsn`이 없으면 캐릭터·맵·로그를 프로세스 안에만 두고 방 테이블도 닫지 않습니다(개발용).
+게임 서버 옵션(sanctum): `-dsn`(환경 변수 `GAME_DSN`, 비우면 메모리), `-sanctum-wait`(대기 30s), `-sanctum-place`(배치 20s), `-sanctum-turn`(환경 변수 `SANCTUM_TURN`, 턴 10s, 0이면 시간 제한 없이 캐릭터가 행동할 때까지 기다림. 게임 시간 `-sanctum-time`은 그대로 적용), `-sanctum-time`(게임 시간 3m), `-sanctum-reward`(보상 100, 0이면 보상 없음, 음수는 시작 때 거부), `-sanctum-bot-wait`(봇 투입 1m, 0이면 봇 없음), `-sanctum-bot-fill`(봇 포함 총 인원, 0은 방 정원), `-sanctum-bot-think`(봇 턴 대기 1s). `-dsn`이 없으면 캐릭터·맵·로그를 프로세스 안에만 두고 방 테이블도 닫지 않습니다(개발용).
 
 ## 코드 구성
 
@@ -51,6 +55,7 @@ sanctum.go    Game, Config
 board.go      칸, 산, 울타리, 성소, 맵 생성과 해시
 skills.go     세 스킬의 범위와 크리티컬
 room.go       gamehost.RoomLogic: 위의 단계들
+bot.go        방을 채우는 봇(BOTS.md)
 store.go      메모리 저장소
 mysql.go      MySQL 저장소
 ```
@@ -58,7 +63,8 @@ mysql.go      MySQL 저장소
 ## 테스트
 
 ```bash
-go test ./games/sanctum                      # 맵, 스킬, 방 진행 단위 테스트
+go test ./games/sanctum                      # 맵, 스킬, 방 진행, 봇 단위 테스트
+BOT_GAMES=600 go test -run TestBotTournament -v ./games/sanctum   # 봇 레벨 대전표
 GOSOCKET_TEST_DSN='user:pass@tcp(127.0.0.1:4406)/go_socket_test' go test -tags mysql ./games/sanctum   # MySQL 저장소 (db/sanctum.sql 적용 필요)
 ```
 

@@ -61,6 +61,9 @@ type Notice struct {
 	RoomName string `json:"name"`
 	Players  int    `json:"players"`
 	Max      int    `json:"max"`
+	// Remaining is the waiting room's time left in ms when the notice was made
+	// (0: none).
+	Remaining int64 `json:"remaining,omitempty"`
 }
 
 // Location is where a user is. Lobby is the lobby server the user logged in

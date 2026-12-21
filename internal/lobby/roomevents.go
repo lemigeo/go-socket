@@ -82,9 +82,9 @@ func (l *Lobby) exitRoom(s *Session, explicit bool) {
 		switch {
 		case err != nil:
 		case owner:
-			l.announce(registry.NoticeClosed, id, "", 0)
+			l.announce(registry.NoticeClosed, id, "", 0, 0, 0)
 		default:
-			l.announce(registry.NoticeUpdate, id, room.Name, int(room.Participants))
+			l.announce(registry.NoticeUpdate, id, room.Name, int(room.Participants), l.capacity(room.Max), l.remaining(room.Age))
 		}
 	})
 	if !ok {
@@ -100,7 +100,7 @@ func (l *Lobby) exitRoom(s *Session, explicit bool) {
 
 // announce tells the members of room id (as Redis lists them now) about a
 // change. For NoticeClosed the member list is emptied as well.
-func (l *Lobby) announce(kind string, id uint64, name string, players int) {
+func (l *Lobby) announce(kind string, id uint64, name string, players, max int, remaining int64) {
 	idStr := strconv.FormatUint(id, 10)
 	type target struct{ player, lobby string }
 	var targets []target
@@ -124,7 +124,7 @@ func (l *Lobby) announce(kind string, id uint64, name string, players int) {
 		for _, t := range targets {
 			n := registry.Notice{
 				Kind: kind, Player: t.player, RoomID: idStr, RoomName: name,
-				Players: players, Max: l.cfg.MaxRoomPlayers,
+				Players: players, Max: max, Remaining: remaining,
 			}
 			if sess := l.byPlayer[t.player]; sess != nil {
 				l.deliver(sess, n)
