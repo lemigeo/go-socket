@@ -6,6 +6,7 @@ import (
 	"net"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/lemigeo/go-socket/internal/link"
 	"github.com/lemigeo/go-socket/internal/pb"
@@ -48,7 +49,9 @@ func (l *Lobby) handleStartGame(s *Session) error {
 		err  error
 	)
 	ok := l.submit(func(ctx context.Context) {
-		room, err = l.rooms.Start(ctx, roomID, s.UID)
+		// A room whose waiting time is over starts with whoever is there, even
+		// when its timer is gone (the lobby that held it restarted).
+		room, err = l.rooms.StartExpired(ctx, roomID, s.UID, l.cfg.RoomWait)
 	}, func() {
 		switch {
 		case errors.Is(err, store.ErrNotOwner):
@@ -75,9 +78,17 @@ func (l *Lobby) handleStartGame(s *Session) error {
 
 // autoStart is the end of a room's waiting time (Config.RoomWait): the game
 // starts with whoever is in the room, even if it is not full. It does nothing
-// when the room has been started, left or closed in the meantime.
+// when the room has been started, left or closed in the meantime. When it
+// cannot try now (the creator has a database request running, the worker's
+// queue is full) or the database fails, it tries again after Config.RoomRetry:
+// a room that is not full could not be started by hand before the waiting time
+// ran out, and must not wait for ever.
 func (l *Lobby) autoStart(s *Session, roomID uint64) {
-	if s.gone || !s.inRoom || !s.owner || s.roomID != roomID || s.busy {
+	if s.gone || !s.inRoom || !s.owner || s.roomID != roomID {
+		return
+	}
+	if s.busy {
+		l.retryAutoStart(s, roomID)
 		return
 	}
 	var (
@@ -95,12 +106,26 @@ func (l *Lobby) autoStart(s *Session, roomID uint64) {
 		default:
 			s.busy = false
 			l.log.Error("auto start failed", "room", roomID, "err", err)
+			l.retryAutoStart(s, roomID)
 		}
 	})
-	if ok {
-		s.busy = true
-		l.log.Debug("room waiting time over: starting the game", "room", roomID)
+	if !ok {
+		l.retryAutoStart(s, roomID)
+		return
 	}
+	s.busy = true
+	l.log.Debug("room waiting time over: starting the game", "room", roomID)
+}
+
+// retryAutoStart runs autoStart again after Config.RoomRetry.
+func (l *Lobby) retryAutoStart(s *Session, roomID uint64) {
+	d := l.cfg.RoomRetry
+	if d <= 0 {
+		d = time.Second
+	}
+	time.AfterFunc(d, func() {
+		l.post(event{kind: evResult, run: func() { l.autoStart(s, roomID) }})
+	})
 }
 
 // startFailed ends a start attempt. reopen puts the room back in the list when

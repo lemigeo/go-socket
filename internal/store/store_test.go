@@ -408,3 +408,28 @@ func TestMemoryStartNow(t *testing.T) {
 		t.Fatalf("want ErrRoomStarted, got %v", err)
 	}
 }
+
+// StartExpired starts a room that is not full once it is old enough: how the
+// creator starts a room whose waiting time is over when no lobby holds its timer.
+func TestMemoryStartExpired(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+	id, _ := m.CreateWithMax(ctx, "four", 7, 4)
+	if _, err := m.StartExpired(ctx, id, 7, time.Hour); !errors.Is(err, ErrRoomNotFull) {
+		t.Fatalf("a young room: want ErrRoomNotFull, got %v", err)
+	}
+	if _, err := m.StartExpired(ctx, id, 7, 0); !errors.Is(err, ErrRoomNotFull) {
+		t.Fatalf("no waiting time is Start: want ErrRoomNotFull, got %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if _, err := m.StartExpired(ctx, id, 8, 10*time.Millisecond); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("want ErrNotOwner, got %v", err)
+	}
+	got, err := m.StartExpired(ctx, id, 7, 10*time.Millisecond)
+	if err != nil || got.Participants != 1 || got.Max != 4 {
+		t.Fatalf("an old room: %+v %v", got, err)
+	}
+	if _, err := m.StartExpired(ctx, id, 7, 10*time.Millisecond); !errors.Is(err, ErrRoomStarted) {
+		t.Fatalf("want ErrRoomStarted, got %v", err)
+	}
+}

@@ -16,6 +16,14 @@
 CREATE DATABASE IF NOT EXISTS go_socket DEFAULT CHARACTER SET utf8mb4;
 USE go_socket;
 
+-- 이미 sanctum_character 테이블을 만들어 둔 DB(운영 DB 포함)는 게임 서버를 배포하기 *전에* 아래를
+-- 한 번 실행해야 한다. 컬럼이 없으면 캐릭터를 읽을 때 "Unknown column 'shape'" 오류가 나서
+-- 모두가 게임에 들어갈 수 없다. (CREATE TABLE IF NOT EXISTS 는 이미 있는 테이블을 바꾸지 않는다.)
+--   ALTER TABLE sanctum_character
+--       ADD COLUMN shape TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '당고 모양' AFTER luck,
+--       ADD COLUMN face  TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '당고 얼굴' AFTER shape,
+--       ADD COLUMN color TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '당고 색깔' AFTER face;
+-- 이미 적용했는지는 SHOW COLUMNS FROM sanctum_character LIKE 'shape'; 로 확인한다.
 CREATE TABLE IF NOT EXISTS sanctum_character (
     id         BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT,
     uid        BIGINT UNSIGNED  NOT NULL COMMENT '유저 ID',

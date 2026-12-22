@@ -106,23 +106,34 @@ func age(sec int64) time.Duration {
 }
 
 func (s *MySQL) Start(ctx context.Context, id, uid uint64) (Room, error) {
-	return s.start(ctx, id, uid, false)
+	return s.start(ctx, id, uid, false, 0)
 }
 
 func (s *MySQL) StartNow(ctx context.Context, id, uid uint64) (Room, error) {
-	return s.start(ctx, id, uid, true)
+	return s.start(ctx, id, uid, true, 0)
+}
+
+func (s *MySQL) StartExpired(ctx context.Context, id, uid uint64, wait time.Duration) (Room, error) {
+	return s.start(ctx, id, uid, false, wait)
 }
 
 // start flips active -> playing with one conditional UPDATE that also checks
 // the creator, so the game starts at most once, whichever lobby server gets
-// the request. A room with its own capacity must be full unless force is set.
+// the request. A room with its own capacity must be full unless force is set
+// or the room is at least expiry old (expiry > 0, whole seconds, rounded up).
 // When it changes nothing, a SELECT says why.
-func (s *MySQL) start(ctx context.Context, id, uid uint64, force bool) (Room, error) {
+func (s *MySQL) start(ctx context.Context, id, uid uint64, force bool, expiry time.Duration) (Room, error) {
 	query := "UPDATE room SET status = ?, updated_at = NOW() WHERE id = ? AND uid = ? AND status = ?"
+	args := []any{StatusPlaying, id, uid, StatusActive}
 	if !force {
-		query += " AND (max_players = 0 OR participants >= max_players)"
+		if expiry > 0 {
+			query += " AND (max_players = 0 OR participants >= max_players OR TIMESTAMPDIFF(SECOND, created_at, NOW()) >= ?)"
+			args = append(args, int64((expiry+time.Second-1)/time.Second))
+		} else {
+			query += " AND (max_players = 0 OR participants >= max_players)"
+		}
 	}
-	res, err := s.db.ExecContext(ctx, query, StatusPlaying, id, uid, StatusActive)
+	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return Room{}, err
 	}

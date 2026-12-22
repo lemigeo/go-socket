@@ -85,6 +85,11 @@ type Rooms interface {
 	// StartNow is Start without the check that every seat is taken: the lobby
 	// calls it when the room's waiting time is over, with whoever is there.
 	StartNow(ctx context.Context, id, uid uint64) (Room, error)
+	// StartExpired is Start, except that a room that is not full still starts
+	// once it is at least wait old. It is how the creator starts a room whose
+	// waiting time is over when no lobby server holds that room's timer any
+	// more (the lobby that made it restarted). A wait of 0 or less is Start.
+	StartExpired(ctx context.Context, id, uid uint64, wait time.Duration) (Room, error)
 	// Reopen undoes Start (the game could not be launched) and does nothing
 	// for a room that is not playing.
 	Reopen(ctx context.Context, id uint64) error
@@ -162,14 +167,20 @@ func (m *Memory) Join(_ context.Context, id uint64, max uint32) (Room, error) {
 }
 
 func (m *Memory) Start(_ context.Context, id, uid uint64) (Room, error) {
-	return m.start(id, uid, false)
+	return m.start(id, uid, false, 0)
 }
 
 func (m *Memory) StartNow(_ context.Context, id, uid uint64) (Room, error) {
-	return m.start(id, uid, true)
+	return m.start(id, uid, true, 0)
 }
 
-func (m *Memory) start(id, uid uint64, force bool) (Room, error) {
+func (m *Memory) StartExpired(_ context.Context, id, uid uint64, wait time.Duration) (Room, error) {
+	return m.start(id, uid, false, wait)
+}
+
+// start moves a room to playing. A room with its own capacity must be full
+// unless force is set or the room is at least expiry old (expiry > 0).
+func (m *Memory) start(id, uid uint64, force bool, expiry time.Duration) (Room, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.rooms[id]
@@ -180,7 +191,7 @@ func (m *Memory) start(id, uid uint64, force bool) (Room, error) {
 		return Room{}, ErrNotOwner
 	case r.Status == StatusPlaying:
 		return Room{}, ErrRoomStarted
-	case !force && r.Max > 0 && r.Participants < r.Max:
+	case !force && r.Max > 0 && r.Participants < r.Max && !(expiry > 0 && time.Since(r.CreatedAt) >= expiry):
 		return Room{}, ErrRoomNotFull
 	}
 	r.Status = StatusPlaying

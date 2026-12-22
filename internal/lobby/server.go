@@ -33,6 +33,10 @@ type Config struct {
 	// the lobby starts the game by itself with whoever is in the room (the game
 	// server fills the empty seats with bots). 0: a room waits for its creator.
 	RoomWait time.Duration
+	// RoomRetry is how long the lobby waits before it tries again to start a
+	// room whose waiting time is over, when it could not (the creator had a
+	// database request running, the database failed). Default 1s.
+	RoomRetry time.Duration
 
 	// MaxStarts bounds the game starts that wait on game servers at once.
 	MaxStarts int
