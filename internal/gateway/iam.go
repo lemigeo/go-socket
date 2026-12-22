@@ -93,16 +93,20 @@ func (s *Server) iamLogin(c *client, req *pb.LoginReq) (string, error) {
 
 	user, err := a.Client.Me(ctx, req.Token)
 	if err != nil {
+		s.log.Warn("IAM login: account lookup failed", "err", err)
 		return "", iamLoginError(err)
 	}
 	if !user.EmailVerified {
+		s.log.Warn("IAM login: email not verified", "user", user.ID)
 		return "", failFatal(pb.ErrUnauthorized, "email not verified")
 	}
 	acc, err := a.Client.CheckAccess(ctx, req.Token, a.service(), req.OrgId, 0)
 	if err != nil {
+		s.log.Warn("IAM login: access check failed", "service", a.service(), "org", req.OrgId, "err", err)
 		return "", iamLoginError(err)
 	}
 	if !acc.Allowed && accessDenied(acc.Reason) {
+		s.log.Warn("IAM login: access denied", "service", a.service(), "org", req.OrgId, "reason", acc.Reason)
 		return "", failFatal(pb.ErrServiceDenied, "no access to the game service: "+acc.Reason)
 	}
 	uid, err := a.Users.Resolve(ctx, user.ID)

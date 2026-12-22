@@ -78,6 +78,13 @@ func startStackWith(t *testing.T, gwCfg gateway.Config, gameCfg func(*gamehost.C
 
 // startStackSized is startStackWith with the room capacity of the lobby servers.
 func startStackSized(t *testing.T, gwCfg gateway.Config, gameCfg func(*gamehost.Config), capacity int) *stack {
+	return startStackFull(t, gwCfg, gameCfg, capacity, 0, 0, nil)
+}
+
+// startStackFull is startStackSized with the lobby's waiting time for rooms and
+// the delay of its retries (see lobby.Config), and a way to wrap the room
+// table (the wrapper gets the stand-in or the real one).
+func startStackFull(t *testing.T, gwCfg gateway.Config, gameCfg func(*gamehost.Config), capacity int, roomWait, roomRetry time.Duration, wrap func(store.Rooms) store.Rooms) *stack {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -85,9 +92,13 @@ func startStackSized(t *testing.T, gwCfg gateway.Config, gameCfg func(*gamehost.
 	s := &stack{t: t, ctx: ctx, reg: registry.NewMemory(), rooms: store.NewMemory(), capacity: capacity}
 	s.stopGame = s.addGameServer("game-1", gameCfg)
 
+	rooms := s.roomStore()
+	if wrap != nil {
+		rooms = wrap(rooms)
+	}
 	ls := lobby.NewServer(lobby.Config{
-		ListenAddr: "127.0.0.1:0", MaxRoomPlayers: capacity, Rooms: s.roomStore(), Name: "lobby-1", Registry: s.registry(),
-		NoticeInterval: 10 * time.Millisecond, Logger: quiet,
+		ListenAddr: "127.0.0.1:0", MaxRoomPlayers: capacity, Rooms: rooms, Name: "lobby-1", Registry: s.registry(),
+		NoticeInterval: 10 * time.Millisecond, Logger: quiet, RoomWait: roomWait, RoomRetry: roomRetry,
 	})
 	if err := ls.Listen(); err != nil {
 		t.Fatal(err)

@@ -80,7 +80,7 @@ func (f *fakeIAM) serve(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(v)
 	}
 	switch {
-	case r.Method == http.MethodGet && r.URL.Path == "/api/auth/me":
+	case r.Method == http.MethodGet && r.URL.Path == "/api/me":
 		reply(200, map[string]any{"id": id, "email": acc.email, "emailVerified": acc.verified})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/usage/services/GAME/access":
 		res := map[string]any{"allowed": acc.reason == "", "serviceCode": "GAME", "hourlyRemainingSeconds": nil, "dailyRemainingSeconds": 900}

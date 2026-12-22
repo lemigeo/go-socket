@@ -23,13 +23,16 @@ const (
 )
 
 type player struct {
-	sess   *gamehost.Session
-	loaded bool // the character is read from the store
+	sess   *gamehost.Session // nil for a bot
+	id     string            // the player ID; a bot has "bot-N"
+	bot    *botBrain         // set for a bot
+	loaded bool              // the character is read from the store (a bot's is made)
 	ch     Character
 
 	health int
 	max    int
 	pos    Cell
+	start  Cell // where it was placed
 	placed bool
 	alive  bool
 	left   bool // gone from the room; counts as dead
@@ -56,10 +59,15 @@ type room struct {
 	lit          map[Cell]bool
 	litOrder     []Cell
 	actions      []ActionRecord
+
+	created time.Time // when the room was made; the bots come BotConfig.Wait after it
+	bots    int       // how many bots are in the room
+	botAt   time.Time // when the bot whose turn it is plays
 }
 
 func newRoom(cfg *Config, env *gamehost.RoomEnv, rng *rand.Rand) *room {
-	return &room{cfg: cfg, env: env, rng: rng, deadline: time.Now().Add(cfg.WaitTime), lit: map[Cell]bool{}, cur: -1}
+	now := time.Now()
+	return &room{cfg: cfg, env: env, rng: rng, deadline: now.Add(cfg.WaitTime), created: now, lit: map[Cell]bool{}, cur: -1}
 }
 
 func (r *room) now() time.Time { return time.Now() }
@@ -87,11 +95,28 @@ func (r *room) ownerID() string {
 		return o
 	}
 	for _, p := range r.players {
-		if p.loaded {
-			return p.sess.PlayerID
+		if p.loaded && p.bot == nil {
+			return p.id
 		}
 	}
 	return ""
+}
+
+// send gives a message to the player; a bot does not read messages.
+func (p *player) send(id uint16, m pb.Message) {
+	if p.sess != nil {
+		p.sess.Send(id, m)
+	}
+}
+
+// humansIn counts the players that are people and have not left.
+func (r *room) humansIn() (n int) {
+	for _, p := range r.players {
+		if p.bot == nil && !p.left {
+			n++
+		}
+	}
+	return n
 }
 
 // ---- Joining and leaving ----
@@ -103,7 +128,7 @@ func (r *room) OnJoin(s *gamehost.Session, _ *pb.JoinedRes) {
 		r.env.EjectUnserved(s)
 		return
 	}
-	p := &player{sess: s}
+	p := &player{sess: s, id: s.PlayerID}
 	r.players = append(r.players, p)
 
 	def := Character{Nickname: defaultNickname(s.PlayerID), Health: r.cfg.MaxHealth, Luck: r.rollLuck()}
@@ -171,6 +196,10 @@ func (r *room) OnLeave(s *gamehost.Session) {
 	wasTurn := r.phase == phPlaying && r.cur >= 0 && r.players[r.cur] == p
 	p.left, p.alive, p.health = true, false, 0
 	r.sendRoomNoti()
+	if r.bots > 0 && r.humansIn() == 0 {
+		r.finish(pb.SanctumEndReason_SANCTUM_END_ABANDONED) // nobody is left to play with
+		return
+	}
 	switch r.phase {
 	case phPlaying:
 		if r.alive() <= 1 {
@@ -228,15 +257,45 @@ func (r *room) OnMessage(s *gamehost.Session, id uint16, payload []byte) error {
 		return r.onAct(p, &req)
 	case pb.MsgSanctumLeaveReq:
 		return r.onLeaveReq(p)
+	case pb.MsgSanctumLookReq:
+		var req pb.SanctumCharacter
+		if err := pb.Unmarshal(payload, &req); err != nil {
+			return gamehost.Fail(pb.ErrBadMessage, "malformed payload")
+		}
+		return r.onLook(p, int(req.Shape), int(req.Face), int(req.Color))
 	}
 	return gamehost.Fail(pb.ErrUnknownMessage, "unknown message id "+pb.MsgName(id))
+}
+
+// onLook sets the dango look of the player's character. It is allowed while
+// the room is waiting, once the character is loaded; the look is stored, so
+// later games start with it, and every player is told.
+func (r *room) onLook(p *player, shape, face, color int) error {
+	switch {
+	case r.phase != phWaiting:
+		return gamehost.Fail(pb.ErrGameStarted, "the game has already started")
+	case !p.loaded:
+		return gamehost.Fail(pb.ErrBadMessage, "your character is not ready yet")
+	case !ValidLook(shape, face, color):
+		return gamehost.Fail(pb.ErrBadMessage, "no such look")
+	}
+	p.ch.Shape, p.ch.Face, p.ch.Color = shape, face, color
+	store := r.cfg.Store
+	id := p.id
+	r.cfg.Run(func(ctx context.Context) {
+		if err := store.SaveLook(ctx, id, shape, face, color); err != nil {
+			r.env.Log().Error("cannot save the look", "player", id, "err", err)
+		}
+	})
+	r.sendRoomNoti()
+	return nil
 }
 
 func (r *room) onStart(p *player) error {
 	switch {
 	case r.phase != phWaiting:
 		return gamehost.Fail(pb.ErrGameStarted, "the game has already started")
-	case p.sess.PlayerID != r.ownerID():
+	case p.id != r.ownerID():
 		return gamehost.Fail(pb.ErrNotRoomOwner, "only the creator can start the game")
 	case r.loadedCount() < MinPlayers:
 		return gamehost.Fail(pb.ErrBadMessage, "at least 2 players are needed")
@@ -269,13 +328,7 @@ func (r *room) onLeaveReq(p *player) error {
 func (r *room) Tick(now time.Time) {
 	switch r.phase {
 	case phWaiting:
-		if !now.Before(r.deadline) {
-			if r.loadedCount() < MinPlayers {
-				r.finish(pb.SanctumEndReason_SANCTUM_END_NOT_ENOUGH_PLAYERS)
-				return
-			}
-			r.start()
-		}
+		r.tickWaiting(now)
 	case phPlacing:
 		if !now.Before(r.deadline) {
 			r.autoPlace()
@@ -285,7 +338,9 @@ func (r *room) Tick(now time.Time) {
 		switch {
 		case !now.Before(r.gameDeadline):
 			r.finish(pb.SanctumEndReason_SANCTUM_END_TIME_UP)
-		case !now.Before(r.turnDeadline):
+		case r.players[r.cur].bot != nil && !now.Before(r.botAt):
+			r.botTurn(now)
+		case r.cfg.TurnTime > 0 && !now.Before(r.turnDeadline):
 			r.skipTurn(now)
 		}
 	}
@@ -332,6 +387,7 @@ func (r *room) mapReady(id uint64, created bool, err error) {
 	r.env.Log().Debug("map ready", "map", id, "new", created, "size", r.board.Size)
 	r.phase = phPlacing
 	r.deadline = r.now().Add(r.cfg.PlaceTime)
+	r.placeBots()
 
 	m := r.board.toPB(id)
 	m.RemainingMs = r.cfg.PlaceTime.Milliseconds()
@@ -365,7 +421,7 @@ func (r *room) onPlace(p *player, c Cell) error {
 		return gamehost.Fail(pb.ErrBadMessage, "that cell is taken")
 	}
 	p.pos, p.placed = c, true
-	p.sess.Send(pb.MsgSanctumPlacedRes, c.pb())
+	p.send(pb.MsgSanctumPlacedRes, c.pb())
 	if r.allPlaced() {
 		r.beginPlay(r.now()) // everybody chose
 	}
@@ -393,7 +449,7 @@ func (r *room) autoPlace() {
 		for _, c := range free {
 			if !r.occupied(c, p) {
 				p.pos, p.placed = c, true
-				p.sess.Send(pb.MsgSanctumPlacedRes, c.pb())
+				p.send(pb.MsgSanctumPlacedRes, c.pb())
 				break
 			}
 		}
@@ -401,6 +457,9 @@ func (r *room) autoPlace() {
 }
 
 func (r *room) beginPlay(now time.Time) {
+	for _, p := range r.players {
+		p.start = p.pos
+	}
 	r.phase = phPlaying
 	r.startedAt = now
 	r.gameDeadline = now.Add(r.cfg.GameTime)
@@ -432,8 +491,18 @@ func (r *room) nextTurn() {
 			p.cd[sk]--
 		}
 	}
-	r.turnDeadline = r.now().Add(r.cfg.TurnTime)
-	noti := &pb.SanctumTurnNoti{Turn: int32(r.turn), PlayerId: p.sess.PlayerID, RemainingMs: r.cfg.TurnTime.Milliseconds()}
+	// RemainingMs 0 in the notice means the turn has no time limit.
+	var turnMs int64
+	if r.cfg.TurnTime > 0 {
+		r.turnDeadline = r.now().Add(r.cfg.TurnTime)
+		turnMs = r.cfg.TurnTime.Milliseconds()
+	} else {
+		r.turnDeadline = time.Time{}
+	}
+	if p.bot != nil {
+		r.botAt = r.now().Add(r.botThink())
+	}
+	noti := &pb.SanctumTurnNoti{Turn: int32(r.turn), PlayerId: p.id, RemainingMs: turnMs}
 	for _, sk := range Skills {
 		noti.Skills = append(noti.Skills, &pb.SanctumSkillState{Skill: sk, Cooldown: int32(p.cd[sk])})
 	}
@@ -442,9 +511,9 @@ func (r *room) nextTurn() {
 
 func (r *room) skipTurn(now time.Time) {
 	p := r.players[r.cur]
-	r.record(ActionRecord{Turn: r.turn, PlayerID: p.sess.PlayerID, CharacterID: p.ch.ID, From: p.pos, To: p.pos, Target: Cell{-1, -1}, Skipped: true, At: now})
+	r.record(ActionRecord{Turn: r.turn, PlayerID: p.id, CharacterID: p.ch.ID, From: p.pos, To: p.pos, Target: Cell{-1, -1}, Skipped: true, At: now})
 	r.env.Broadcast(pb.MsgSanctumActNoti, &pb.SanctumActNoti{
-		Turn: int32(r.turn), PlayerId: p.sess.PlayerID, Skipped: true, LitSanctums: r.litCells(),
+		Turn: int32(r.turn), PlayerId: p.id, Skipped: true, LitSanctums: r.litCells(),
 	})
 	r.nextTurn()
 }
@@ -512,16 +581,16 @@ func (r *room) onAct(p *player, req *pb.SanctumActReq) error {
 			if dead {
 				q.health, q.alive = 0, false
 			}
-			hits = append(hits, &pb.SanctumHit{PlayerId: q.sess.PlayerID, Damage: int32(dmg), Critical: crit, Multiplier: float32(mult), Health: int32(q.health), Dead: dead})
-			hitRecs = append(hitRecs, HitRecord{PlayerID: q.sess.PlayerID, Damage: dmg, Critical: crit, Mult: mult, Health: q.health, Dead: dead})
+			hits = append(hits, &pb.SanctumHit{PlayerId: q.id, Damage: int32(dmg), Critical: crit, Multiplier: float32(mult), Health: int32(q.health), Dead: dead})
+			hitRecs = append(hitRecs, HitRecord{PlayerID: q.id, Damage: dmg, Critical: crit, Mult: mult, Health: q.health, Dead: dead})
 		}
 	}
-	r.record(ActionRecord{Turn: r.turn, PlayerID: p.sess.PlayerID, CharacterID: p.ch.ID, From: from, To: to, Skill: req.Skill, Target: target, Hits: hitRecs, Lit: newlyLit, At: r.now()})
+	r.record(ActionRecord{Turn: r.turn, PlayerID: p.id, CharacterID: p.ch.ID, From: from, To: to, Skill: req.Skill, Target: target, Hits: hitRecs, Lit: newlyLit, At: r.now()})
 
-	noti := &pb.SanctumActNoti{Turn: int32(r.turn), PlayerId: p.sess.PlayerID, Skill: req.Skill, Hits: hits, LitSanctums: r.litCells()}
+	noti := &pb.SanctumActNoti{Turn: int32(r.turn), PlayerId: p.id, Skill: req.Skill, Hits: hits, LitSanctums: r.litCells()}
 	r.env.BroadcastExcept(p.sess, pb.MsgSanctumActNoti, noti)
 	noti.Position = to.pb() // where the character ended is its own secret
-	p.sess.Send(pb.MsgSanctumActNoti, noti)
+	p.send(pb.MsgSanctumActNoti, noti)
 
 	r.nextTurn()
 	return nil
@@ -551,16 +620,19 @@ func (r *room) finish(reason pb.SanctumEndReason) {
 	if played {
 		for i, p := range r.players {
 			var reward int64
-			if rewarded && p.alive {
+			if rewarded && p.alive && p.bot == nil {
 				reward = r.cfg.Reward
 			}
 			winner := rewarded && p.alive && p.health == best
 			end.Results = append(end.Results, &pb.SanctumResult{
-				PlayerId: p.sess.PlayerID, Nickname: p.ch.Nickname, Health: int32(p.health), Alive: p.alive,
+				PlayerId: p.id, Nickname: p.ch.Nickname, Health: int32(p.health), Alive: p.alive,
 				Winner: winner, Reward: reward, Money: p.ch.Money + reward,
 			})
+			if p.bot != nil {
+				continue // a bot has no character in the store
+			}
 			rec.Members = append(rec.Members, MemberRecord{
-				PlayerID: p.sess.PlayerID, CharacterID: p.ch.ID, Nickname: p.ch.Nickname, Luck: p.ch.Luck,
+				PlayerID: p.id, CharacterID: p.ch.ID, Nickname: p.ch.Nickname, Luck: p.ch.Luck,
 				StartHealth: p.max, FinalHealth: p.health, Alive: p.alive, Winner: winner, Reward: reward, TurnOrder: i + 1,
 			})
 		}
@@ -619,7 +691,7 @@ func (r *room) remainingMs() int64 {
 // its owner only.
 func (r *room) sendRoomNoti() {
 	for _, to := range r.players {
-		if to.left {
+		if to.left || to.bot != nil {
 			continue
 		}
 		n := &pb.SanctumRoomNoti{
@@ -630,7 +702,8 @@ func (r *room) sendRoomNoti() {
 			if !p.loaded {
 				continue
 			}
-			c := &pb.SanctumCharacter{PlayerId: p.sess.PlayerID, Nickname: p.ch.Nickname, Health: int32(p.health), MaxHealth: int32(p.max), Alive: p.alive}
+			c := &pb.SanctumCharacter{PlayerId: p.id, Nickname: p.ch.Nickname, Health: int32(p.health), MaxHealth: int32(p.max), Alive: p.alive,
+				Shape: int32(p.ch.Shape), Face: int32(p.ch.Face), Color: int32(p.ch.Color)}
 			if p == to {
 				c.Luck = int32(p.ch.Luck)
 			}

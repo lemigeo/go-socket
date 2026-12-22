@@ -17,6 +17,22 @@ type Character struct {
 	Health   int   // the health it starts a game with
 	Luck     int   // chance of a critical hit, in 1/1000
 	Money    int64 // game money
+
+	// The dango's look: indexes into the client's shapes, faces and colors.
+	Shape, Face, Color int
+}
+
+// Look limits: how many shapes, faces and colors the client draws. A look
+// outside them is refused, so every client can draw every character.
+const (
+	ShapeCount = 3
+	FaceCount  = 8
+	ColorCount = 10
+)
+
+// ValidLook reports whether shape, face and color are all in range.
+func ValidLook(shape, face, color int) bool {
+	return shape >= 0 && shape < ShapeCount && face >= 0 && face < FaceCount && color >= 0 && color < ColorCount
 }
 
 // HitRecord is one character hit by one action.
@@ -79,6 +95,8 @@ type Store interface {
 	// LoadOrCreateCharacter returns the character of the player, creating it
 	// from def (nickname, health, luck) when the player has none yet.
 	LoadOrCreateCharacter(ctx context.Context, playerID string, def Character) (Character, error)
+	// SaveLook stores the dango's look of the player's character.
+	SaveLook(ctx context.Context, playerID string, shape, face, color int) error
 	// FindOrSaveMap looks for a map with this hash and stores the map when
 	// there is none. It returns the map's ID and whether it was stored now.
 	FindOrSaveMap(ctx context.Context, hash string, data MapData) (id uint64, created bool, err error)
@@ -125,6 +143,20 @@ func (m *Memory) LoadOrCreateCharacter(_ context.Context, playerID string, def C
 	def.ID, def.PlayerID = m.nextChar, playerID
 	m.chars[playerID] = &def
 	return def, nil
+}
+
+func (m *Memory) SaveLook(_ context.Context, playerID string, shape, face, color int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.FailCharacters {
+		return errFailed
+	}
+	c, ok := m.chars[playerID]
+	if !ok {
+		return ErrBadPlayerID
+	}
+	c.Shape, c.Face, c.Color = shape, face, color
+	return nil
 }
 
 func (m *Memory) FindOrSaveMap(_ context.Context, hash string, data MapData) (uint64, bool, error) {

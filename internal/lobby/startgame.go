@@ -6,6 +6,7 @@ import (
 	"net"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/lemigeo/go-socket/internal/link"
 	"github.com/lemigeo/go-socket/internal/pb"
@@ -48,7 +49,9 @@ func (l *Lobby) handleStartGame(s *Session) error {
 		err  error
 	)
 	ok := l.submit(func(ctx context.Context) {
-		room, err = l.rooms.Start(ctx, roomID, s.UID)
+		// A room whose waiting time is over starts with whoever is there, even
+		// when its timer is gone (the lobby that held it restarted).
+		room, err = l.rooms.StartExpired(ctx, roomID, s.UID, l.cfg.RoomWait)
 	}, func() {
 		switch {
 		case errors.Is(err, store.ErrNotOwner):
@@ -57,6 +60,8 @@ func (l *Lobby) handleStartGame(s *Session) error {
 			l.startFailed(s, roomID, false, pb.ErrGameStarted, "the game has already started")
 		case errors.Is(err, store.ErrRoomNotFound):
 			l.startFailed(s, roomID, false, pb.ErrRoomNotFound, "no such room")
+		case errors.Is(err, store.ErrRoomNotFull):
+			l.startFailed(s, roomID, false, pb.ErrBadMessage, "the room is not full yet")
 		case err != nil:
 			l.log.Error("start game failed", "room", roomID, "err", err)
 			l.startFailed(s, roomID, false, pb.ErrInternal, "cannot start the game")
@@ -69,6 +74,58 @@ func (l *Lobby) handleStartGame(s *Session) error {
 	}
 	s.busy = true
 	return nil
+}
+
+// autoStart is the end of a room's waiting time (Config.RoomWait): the game
+// starts with whoever is in the room, even if it is not full. It does nothing
+// when the room has been started, left or closed in the meantime. When it
+// cannot try now (the creator has a database request running, the worker's
+// queue is full) or the database fails, it tries again after Config.RoomRetry:
+// a room that is not full could not be started by hand before the waiting time
+// ran out, and must not wait for ever.
+func (l *Lobby) autoStart(s *Session, roomID uint64) {
+	if s.gone || !s.inRoom || !s.owner || s.roomID != roomID {
+		return
+	}
+	if s.busy {
+		l.retryAutoStart(s, roomID)
+		return
+	}
+	var (
+		room store.Room
+		err  error
+	)
+	ok := l.submit(func(ctx context.Context) {
+		room, err = l.rooms.StartNow(ctx, roomID, s.UID)
+	}, func() {
+		switch {
+		case err == nil:
+			l.collect(s, room)
+		case errors.Is(err, store.ErrRoomStarted), errors.Is(err, store.ErrRoomNotFound), errors.Is(err, store.ErrNotOwner):
+			s.busy = false // started or closed already
+		default:
+			s.busy = false
+			l.log.Error("auto start failed", "room", roomID, "err", err)
+			l.retryAutoStart(s, roomID)
+		}
+	})
+	if !ok {
+		l.retryAutoStart(s, roomID)
+		return
+	}
+	s.busy = true
+	l.log.Debug("room waiting time over: starting the game", "room", roomID)
+}
+
+// retryAutoStart runs autoStart again after Config.RoomRetry.
+func (l *Lobby) retryAutoStart(s *Session, roomID uint64) {
+	d := l.cfg.RoomRetry
+	if d <= 0 {
+		d = time.Second
+	}
+	time.AfterFunc(d, func() {
+		l.post(event{kind: evResult, run: func() { l.autoStart(s, roomID) }})
+	})
 }
 
 // startFailed ends a start attempt. reopen puts the room back in the list when
@@ -166,7 +223,7 @@ func (l *Lobby) create(s *Session, room store.Room, members []string, cands []re
 		RoomID:     strconv.FormatUint(room.ID, 10),
 		RoomName:   room.Name,
 		Owner:      s.PlayerID,
-		MaxPlayers: uint16(l.cfg.MaxRoomPlayers),
+		MaxPlayers: uint16(l.capacity(room.Max)),
 		Attendees:  members,
 	}
 	go func() {
@@ -239,7 +296,7 @@ func (l *Lobby) notify(room store.Room, moved []movedPlayer) {
 	for _, m := range moved {
 		n := registry.Notice{
 			Player: m.player, RoomID: idStr, RoomName: room.Name,
-			Players: len(moved), Max: l.cfg.MaxRoomPlayers,
+			Players: len(moved), Max: l.capacity(room.Max),
 		}
 		if sess := l.byPlayer[m.player]; sess != nil {
 			l.deliver(sess, n)
@@ -263,7 +320,7 @@ func (l *Lobby) deliver(s *Session, n registry.Notice) {
 	if !s.inRoom || strconv.FormatUint(s.roomID, 10) != n.RoomID {
 		return
 	}
-	info := &pb.RoomInfo{Id: n.RoomID, Name: n.RoomName, Players: int32(n.Players), MaxPlayers: int32(n.Max)}
+	info := &pb.RoomInfo{Id: n.RoomID, Name: n.RoomName, Players: int32(n.Players), MaxPlayers: int32(n.Max), RemainingMs: n.Remaining}
 	switch n.Kind {
 	case registry.NoticeUpdate:
 		s.Send(pb.MsgRoomUpdateNoti, info)

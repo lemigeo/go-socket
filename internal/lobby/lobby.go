@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strconv"
+	"time"
 
 	"github.com/lemigeo/go-socket/internal/link"
 	"github.com/lemigeo/go-socket/internal/pb"
@@ -245,7 +246,7 @@ func (l *Lobby) handleListRooms(s *Session) error {
 		for _, r := range list {
 			res.Rooms = append(res.Rooms, &pb.RoomInfo{
 				Id: strconv.FormatUint(r.ID, 10), Name: r.Name,
-				Players: int32(r.Participants), MaxPlayers: int32(l.cfg.MaxRoomPlayers),
+				Players: int32(r.Participants), MaxPlayers: int32(l.capacity(r.Max)),
 			})
 		}
 		s.Send(pb.MsgListRoomsRes, res)
@@ -257,8 +258,9 @@ func (l *Lobby) handleListRooms(s *Session) error {
 }
 
 // handleCreateRoom inserts the room. Its ID is the database's auto-increment
-// ID, so the room exists once the insert has finished. All rooms have the
-// lobby's configured capacity: the table stores no per-room maximum.
+// ID, so the room exists once the insert has finished. The room keeps the
+// capacity the creator asked for (2 up to the lobby's capacity); without one it
+// takes the lobby's capacity. A room with its own capacity starts only when full.
 func (l *Lobby) handleCreateRoom(s *Session, req *pb.CreateRoomReq) error {
 	if s.inRoom || s.busy {
 		return fail(pb.ErrAlreadyInRoom, "already in a room or waiting for one")
@@ -267,12 +269,22 @@ func (l *Lobby) handleCreateRoom(s *Session, req *pb.CreateRoomReq) error {
 	if name == "" {
 		name = sanitize(s.PlayerID+"'s room", maxRoomName)
 	}
+	var roomMax uint32
+	if req.MaxPlayers > 0 {
+		roomMax = uint32(req.MaxPlayers)
+		if roomMax < 2 {
+			roomMax = 2
+		}
+		if limit := uint32(l.cfg.MaxRoomPlayers); roomMax > limit {
+			roomMax = limit
+		}
+	}
 	var (
 		id  uint64
 		err error
 	)
 	ok := l.submit(func(ctx context.Context) {
-		id, err = l.rooms.Create(ctx, name, s.UID)
+		id, err = l.rooms.CreateWithMax(ctx, name, s.UID, roomMax)
 	}, func() {
 		s.busy = false
 		switch {
@@ -284,7 +296,9 @@ func (l *Lobby) handleCreateRoom(s *Session, req *pb.CreateRoomReq) error {
 		case s.gone:
 			l.release(id) // the creator left while the insert was running
 		default:
-			l.joined(s, id, name, 1, true)
+			l.log.Debug("room created", "room", id, "requested_max", req.MaxPlayers, "max", roomMax, "lobby_capacity", l.cfg.MaxRoomPlayers)
+			l.joined(s, id, name, 1, roomMax, 0, true)
+			l.armRoomTimer(s, id)
 		}
 	})
 	if !ok {
@@ -333,7 +347,7 @@ func (l *Lobby) handleJoinRoom(s *Session, req *pb.JoinRoomReq) error {
 		case s.gone:
 			l.release(id)
 		default:
-			l.joined(s, room.ID, room.Name, room.Participants, false)
+			l.joined(s, room.ID, room.Name, room.Participants, room.Max, room.Age, false)
 		}
 	})
 	if !ok {
@@ -346,18 +360,18 @@ func (l *Lobby) handleJoinRoom(s *Session, req *pb.JoinRoomReq) error {
 // joined records the booked seat, adds the player to the room's member list in
 // Redis (the game start reads it there, whichever lobby server it runs on) and
 // answers with JOINED_RES.
-func (l *Lobby) joined(s *Session, roomID uint64, name string, players uint32, owner bool) {
+func (l *Lobby) joined(s *Session, roomID uint64, name string, players, roomMax uint32, age time.Duration, owner bool) {
 	s.inRoom, s.roomID, s.owner = true, roomID, owner
 	l.loc.AddRoomMember(strconv.FormatUint(roomID, 10), s.PlayerID)
 	s.Send(pb.MsgJoinedRes, &pb.JoinedRes{
 		Room: &pb.RoomInfo{
 			Id: strconv.FormatUint(roomID, 10), Name: name,
-			Players: int32(players), MaxPlayers: int32(l.cfg.MaxRoomPlayers),
+			Players: int32(players), MaxPlayers: int32(l.capacity(roomMax)), RemainingMs: l.remaining(age),
 		},
 		You: s.PlayerID,
 	})
 	if !owner { // the creator is alone in a new room: nobody to tell
-		l.announce(registry.NoticeUpdate, roomID, name, int(players))
+		l.announce(registry.NoticeUpdate, roomID, name, int(players), l.capacity(roomMax), l.remaining(age))
 	}
 	l.log.Debug("player in waiting room", "player", s.PlayerID, "room", roomID, "owner", owner)
 }
@@ -392,6 +406,37 @@ func (l *Lobby) leaveRoom(s *Session) {
 	s.inRoom, s.owner = false, false
 	l.loc.RemoveRoomMember(strconv.FormatUint(s.roomID, 10), s.PlayerID)
 	l.release(s.roomID)
+}
+
+// capacity is the number of seats of a room whose own capacity is roomMax
+// (0: none, so the lobby's capacity).
+func (l *Lobby) capacity(roomMax uint32) int {
+	return int(store.Capacity(roomMax, uint32(l.cfg.MaxRoomPlayers)))
+}
+
+// remaining is the time a room of the given age has left (in ms, at least 1),
+// or 0 when rooms have no waiting time.
+func (l *Lobby) remaining(age time.Duration) int64 {
+	if l.cfg.RoomWait <= 0 {
+		return 0
+	}
+	left := (l.cfg.RoomWait - age).Milliseconds()
+	if left < 1 {
+		left = 1
+	}
+	return left
+}
+
+// armRoomTimer starts the waiting time of a room its creator s has just made.
+// The creator's lobby server keeps the timer, so a lobby that restarts forgets
+// it (the room is still there, and its creator starts it by hand).
+func (l *Lobby) armRoomTimer(s *Session, roomID uint64) {
+	if l.cfg.RoomWait <= 0 {
+		return
+	}
+	time.AfterFunc(l.cfg.RoomWait, func() {
+		l.post(event{kind: evResult, run: func() { l.autoStart(s, roomID) }})
+	})
 }
 
 // release gives a seat in room id back to the database.

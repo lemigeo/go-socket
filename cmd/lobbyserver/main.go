@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql" // registers the "mysql" driver for store.OpenMySQL
 
@@ -28,6 +29,7 @@ func main() {
 		listen   = flag.String("listen", ":9100", "internal address gateways connect to")
 		dsn      = flag.String("dsn", os.Getenv("LOBBY_DSN"), "MySQL DSN, e.g. user:pass@tcp(127.0.0.1:4406)/go_socket (default: $LOBBY_DSN; empty: a private in-memory room list, for development only)")
 		maxRoom  = flag.Int("max-room-players", 8, "capacity of every room")
+		roomWait = flag.Duration("room-wait", time.Minute, "how long a waiting room waits for players; then the lobby starts the game with whoever is there (the game server fills the empty seats with bots); 0: wait for the creator")
 		listMax  = flag.Int("list-limit", 100, "most rooms returned by one room list")
 		name     = flag.String("name", os.Getenv("LOBBY_SERVER_NAME"), "this server's name in Redis (default: $LOBBY_SERVER_NAME, then the host name); unique per instance")
 		redisAdr = flag.String("redis", os.Getenv("REDIS_ADDR"), "Redis address host:port (default: $REDIS_ADDR; empty: user locations are kept in this process only)")
@@ -79,6 +81,7 @@ func main() {
 		Name:           *name,
 		Game:           *gameName,
 		MaxRoomPlayers: *maxRoom,
+		RoomWait:       *roomWait,
 		ListLimit:      *listMax,
 		Rooms:          rooms,
 		Registry:       reg,
