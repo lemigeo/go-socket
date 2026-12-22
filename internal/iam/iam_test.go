@@ -19,7 +19,7 @@ func fake(t *testing.T, h http.HandlerFunc) *Client {
 
 func TestMeSendsTheBearerToken(t *testing.T) {
 	c := fake(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/auth/me" || r.Header.Get("Authorization") != "Bearer tok" {
+		if r.URL.Path != "/api/me" || r.Header.Get("Authorization") != "Bearer tok" {
 			t.Errorf("request: %s %q", r.URL.Path, r.Header.Get("Authorization"))
 		}
 		json.NewEncoder(w).Encode(map[string]any{"id": "u-1", "email": "a@b.c", "emailVerified": true})

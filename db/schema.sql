@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS room (
     name         VARCHAR(1024)   NOT NULL COMMENT '방 이름',
     uid          BIGINT UNSIGNED NOT NULL COMMENT '방을 만든 유저 ID',
     participants INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '참가자 수',
+    max_players  INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '방의 정원. 0이면 정원 지정 없음(로비 설정 정원, 인원 제한 없이 시작)',
     status       TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '0: 비활성, 1: 활성, 2: 게임 중',
     created_at   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -28,6 +29,8 @@ CREATE TABLE IF NOT EXISTS room (
   DEFAULT CHARSET = utf8mb4;
 
 -- 이미 room 테이블을 만들어 둔 DB는 아래만 실행하면 된다.
+--   ALTER TABLE room
+--       ADD COLUMN max_players INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '방의 정원. 0이면 정원 지정 없음' AFTER participants;
 --   ALTER TABLE room
 --       ADD COLUMN status TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '0: 비활성, 1: 활성' AFTER participants,
 --       ADD KEY idx_room_status (status);

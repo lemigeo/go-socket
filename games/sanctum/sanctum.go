@@ -26,7 +26,7 @@ type Config struct {
 
 	WaitTime  time.Duration // how long a room waits for its creator to start the game (30s)
 	PlaceTime time.Duration // how long the characters have to choose their start cells (20s)
-	TurnTime  time.Duration // one character's turn (10s)
+	TurnTime  time.Duration // one character's turn (10s); NoTurnLimit waits for the character without a time limit
 	GameTime  time.Duration // the game ends after this much play (3m)
 
 	Reward    int64 // game money for every character that is alive at the end; 0 gives none, below 0 is refused by Validate (the default of 100 belongs to the command's flag)
@@ -36,9 +36,16 @@ type Config struct {
 	// created; the character keeps it.
 	LuckMin, LuckMax int // 50 and 300
 
+	// Bot fills rooms that did not get their players with bots (off by default).
+	Bot BotConfig
+
 	// Seed makes the random choices of the rooms repeatable; 0 seeds every room differently.
 	Seed int64
 }
+
+// NoTurnLimit as Config.TurnTime lets a turn last until the character acts (the game's
+// GameTime still ends the game). The command maps its flag value 0 to it.
+const NoTurnLimit time.Duration = -1
 
 // Validate reports a setting that cannot be used. Reward is added to the
 // characters' money, which the database keeps unsigned: a negative reward
@@ -47,7 +54,7 @@ func (c Config) Validate() error {
 	if c.Reward < 0 {
 		return fmt.Errorf("sanctum: reward must not be negative (got %d)", c.Reward)
 	}
-	return nil
+	return c.Bot.validate()
 }
 
 func (c *Config) setDefaults() {
@@ -69,7 +76,7 @@ func (c *Config) setDefaults() {
 	if c.PlaceTime <= 0 {
 		c.PlaceTime = 20 * time.Second
 	}
-	if c.TurnTime <= 0 {
+	if c.TurnTime == 0 {
 		c.TurnTime = 10 * time.Second
 	}
 	if c.GameTime <= 0 {

@@ -69,6 +69,7 @@ enum MsgId {
   SANCTUM_PLACE_REQ   = 1201;  // Cell: choose the start cell
   SANCTUM_ACT_REQ     = 1202;  // SanctumActReq: move one cell, then use a skill
   SANCTUM_LEAVE_REQ   = 1203;  // no body: go back to the lobby (when allowed)
+  SANCTUM_LOOK_REQ    = 1204;  // SanctumCharacter: only shape, face and color are read
   SANCTUM_ROOM_NOTI   = 1210;  // SanctumRoomNoti: phase, deadline, characters
   SANCTUM_MAP_NOTI    = 1211;  // SanctumMapNoti: the generated map
   SANCTUM_PLACED_RES  = 1212;  // Cell: your start cell as the server accepted it
@@ -166,6 +167,9 @@ message RoomInfo {
   string name = 2;
   int32 players = 3;
   int32 max_players = 4;
+  // Waiting room: ms until the lobby starts the game by itself, counted from
+  // when this message was sent. 0: no timer.
+  int64 remaining_ms = 5;
 }
 
 message ListRoomsRes {
@@ -293,6 +297,9 @@ message SanctumCharacter {
   int32 max_health = 4;
   bool alive = 5;
   int32 luck = 6;  // critical hit chance in 1/1000; only told to its owner
+  int32 shape = 7;  // dango look: body shape
+  int32 face = 8;   // dango look: face
+  int32 color = 9;  // dango look: color
 }
 
 message SanctumRoomNoti {
